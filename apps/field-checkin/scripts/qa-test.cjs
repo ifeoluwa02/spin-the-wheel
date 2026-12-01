@@ -16,6 +16,7 @@ try {
       path.join(projectRoot, "lib/geo.ts"),
       path.join(projectRoot, "lib/auth.ts"),
       path.join(projectRoot, "lib/survey-templates.ts"),
+      path.join(projectRoot, "lib/backup-utils.ts"),
       "--outDir",
       outDir,
       "--module",
@@ -66,6 +67,14 @@ try {
     generateRespondentId,
     findDuplicateUniqueSurveyAnswer,
   } = require(path.join(outDir, "survey-templates.js"));
+  const {
+    buildBackupObjectKey,
+    serializeAndCompressBackup,
+    verifyCronSecret,
+    parseServiceAccountJson,
+    sanitizeCheckInsForBackup,
+  } = require(path.join(outDir, "backup-utils.js"));
+  const zlib = require("node:zlib");
 
   const results = [];
 
@@ -480,6 +489,70 @@ try {
       sanitizeHexColor("red; background-image: url(javascript:alert(1))", "#14B8A6"),
       "#14B8A6"
     );
+  });
+
+  // ── 6. CLOUDFLARE R2 NIGHTLY BACKUP & CRON AUTH QA ──
+  test("Backup Cron", "Builds date-partitioned R2 object keys and latest manifest key", () => {
+    const fixedDate = new Date("2026-11-30T01:00:00.000Z");
+    const keys = buildBackupObjectKey({ app: "field-checkin", mode: "full", date: fixedDate });
+    assert.equal(
+      keys.objectKey,
+      "backups/field-checkin/2026-11-30/field-checkin-full-2026-11-30T01-00-00Z.json.gz"
+    );
+    assert.equal(keys.manifestKey, "backups/field-checkin/latest.json");
+    assert.equal(keys.dateFolder, "2026-11-30");
+  });
+
+  test("Backup Cron", "Compresses snapshot to valid gzip JSON with SHA-256 checksum", () => {
+    const sample = {
+      schemaVersion: 1,
+      app: "field-checkin",
+      mode: "full",
+      generatedAt: "2026-11-30T01:00:00.000Z",
+      generatedAtMs: 1796000400000,
+      includePhotos: true,
+      counts: { campaigns: 1, checkins: 1, surveys: 1 },
+      collections: {
+        campaigns: [{ _docId: "molfix", name: "Molfix Activation" }],
+        checkins: [{ _docId: "molfix__hosp1__2026-11-30", status: "verified" }],
+        surveys: [{ _docId: "MOLFIX-849201", respondentName: "Mrs. Ade" }],
+      },
+    };
+    const { gzipped, rawBytes, gzipBytes, sha256 } = serializeAndCompressBackup(sample);
+    assert.ok(rawBytes > 0 && gzipBytes > 0);
+    assert.match(sha256, /^[0-9a-f]{64}$/);
+    const restored = JSON.parse(zlib.gunzipSync(gzipped).toString("utf8"));
+    assert.equal(restored.collections.surveys[0]._docId, "MOLFIX-849201");
+  });
+
+  test("Backup Cron", "Enforces timing-safe CRON_SECRET verification and parses raw or base64 service accounts", () => {
+    const secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    assert.equal(verifyCronSecret(`Bearer ${secret}`, secret), true);
+    assert.equal(verifyCronSecret("Bearer wrong-secret", secret), false);
+    assert.equal(verifyCronSecret(`Bearer ${secret}`, "short"), false);
+    assert.equal(verifyCronSecret(null, secret), false);
+
+    const rawSa = JSON.stringify({
+      project_id: "demo-proj",
+      client_email: "backup@demo-proj.iam.gserviceaccount.com",
+      private_key: "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n",
+    });
+    const parsedRaw = parseServiceAccountJson(rawSa);
+    assert.ok(parsedRaw);
+    assert.equal(parsedRaw.project_id, "demo-proj");
+    assert.ok(parsedRaw.private_key.includes("\nABC\n"));
+
+    const parsedB64 = parseServiceAccountJson(Buffer.from(rawSa, "utf8").toString("base64"));
+    assert.ok(parsedB64);
+    assert.equal(parsedB64.client_email, "backup@demo-proj.iam.gserviceaccount.com");
+
+    const compact = sanitizeCheckInsForBackup(
+      [{ _docId: "c1", photoUrl: "data:image/jpeg;base64,AAA", photoSha256: "abc123" }],
+      false
+    );
+    assert.equal("photoUrl" in compact[0], false);
+    assert.equal(compact[0].photoSha256, "abc123");
+    assert.equal(compact[0].photoOmittedForSize, true);
   });
 
   const passed = results.filter((r) => r.passed).length;
