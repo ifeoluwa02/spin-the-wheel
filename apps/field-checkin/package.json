@@ -11,7 +11,9 @@
   },
   "dependencies": {
     "@activation/shared": "*",
+    "@aws-sdk/client-s3": "^3.1181.0",
     "firebase": "^10.13.0",
+    "firebase-admin": "^14.5.1",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.469.0",
     "next": "^14.2.24",
