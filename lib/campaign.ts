@@ -553,6 +553,100 @@ export async function getStoreOrChainAnalytics(
   return { totalSpins, totalWinners, prizeCounts };
 }
 
+export interface StoreBranchPrizeStats {
+  spins: number;
+  winners: number;
+  prizeCounts: Record<string, number>;
+}
+
+export interface FullCampaignStorePrizeMatrix {
+  totalSpins: number;
+  totalWinners: number;
+  prizeCounts: Record<string, number>;
+  byStoreCode: Record<string, StoreBranchPrizeStats>;
+  unassigned: StoreBranchPrizeStats;
+}
+
+const fullMatrixCache = new Map<
+  string,
+  { data: FullCampaignStorePrizeMatrix; expiresAt: number }
+>();
+
+/**
+ * Aggregates the complete Store Branch x Prize matrix across all participants
+ * of a campaign in a single pass, cached in memory for 120s.
+ */
+export async function getFullCampaignStorePrizeMatrix(
+  campaignId: string,
+  forceSync: boolean = false
+): Promise<FullCampaignStorePrizeMatrix> {
+  const empty: FullCampaignStorePrizeMatrix = {
+    totalSpins: 0,
+    totalWinners: 0,
+    prizeCounts: {},
+    byStoreCode: {},
+    unassigned: { spins: 0, winners: 0, prizeCounts: {} },
+  };
+  if (!campaignId) return empty;
+
+  if (!forceSync) {
+    const cached = fullMatrixCache.get(campaignId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+  }
+
+  let totalSpins = 0;
+  let totalWinners = 0;
+  const prizeCounts: Record<string, number> = {};
+  const byStoreCode: Record<string, StoreBranchPrizeStats> = {};
+  const unassigned: StoreBranchPrizeStats = { spins: 0, winners: 0, prizeCounts: {} };
+
+  try {
+    const q = query(
+      collection(db, "participants"),
+      where("campaignId", "==", campaignId)
+    );
+    const snap = await getDocs(q);
+    totalSpins = snap.size;
+
+    snap.forEach((docSnap) => {
+      const p = docSnap.data();
+      const rawCode = typeof p.storeCode === "string" ? p.storeCode.trim().toLowerCase() : "";
+      const bucket = rawCode
+        ? (byStoreCode[rawCode] ||= { spins: 0, winners: 0, prizeCounts: {} })
+        : unassigned;
+
+      bucket.spins++;
+      if (p.won) {
+        totalWinners++;
+        bucket.winners++;
+        const pid = String(p.prizeId || "unknown");
+        prizeCounts[pid] = (prizeCounts[pid] || 0) + 1;
+        bucket.prizeCounts[pid] = (bucket.prizeCounts[pid] || 0) + 1;
+      }
+    });
+
+    const result: FullCampaignStorePrizeMatrix = {
+      totalSpins,
+      totalWinners,
+      prizeCounts,
+      byStoreCode,
+      unassigned,
+    };
+
+    fullMatrixCache.set(campaignId, {
+      data: result,
+      expiresAt: Date.now() + 120_000, // 2-minute server cache
+    });
+
+    return result;
+  } catch (err) {
+    console.warn("getFullCampaignStorePrizeMatrix error:", err);
+    return empty;
+  }
+}
+
 export interface GetParticipantsOptions {
   limit?: number;
   startAfterCreatedAt?: number;

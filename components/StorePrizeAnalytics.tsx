@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import type { Campaign, StoreLocation, Participant, Prize } from "@/types";
 import {
   Trophy,
@@ -21,6 +21,8 @@ import {
   Filter,
   Check,
   Loader2,
+  FileSpreadsheet,
+  FileText,
 } from "lucide-react";
 
 interface StorePrizeAnalyticsProps {
@@ -99,6 +101,20 @@ export default function StorePrizeAnalytics({
   const [allStoresSearch, setAllStoresSearch] = useState<string>("");
   const [directorySearch, setDirectorySearch] = useState<string>("");
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const [isExportingXlsx, setIsExportingXlsx] = useState<boolean>(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    function handleOutsideClick(e: MouseEvent) {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [exportMenuOpen]);
 
   const stores = useMemo(() => campaign.stores || [], [campaign.stores]);
   const prizes = useMemo(() => campaign.prizes || [], [campaign.prizes]);
@@ -368,7 +384,67 @@ export default function StorePrizeAnalytics({
     }
   }
 
+  function buildVisualExportParams(format: "xlsx" | "pdf") {
+    const params = new URLSearchParams();
+    params.set("c", campaignSlug);
+    params.set("format", format);
+
+    if (subTab === "all_stores") {
+      params.set("chain", "all");
+    } else {
+      if (selectedChain && selectedChain !== "all") {
+        params.set("chain", selectedChain);
+      }
+      if (selectedBranchId && selectedBranchId !== "all") {
+        const branchStore = availableBranches.find(
+          (b) => b.id === selectedBranchId || b.code === selectedBranchId
+        );
+        params.set("store", branchStore?.code || selectedBranchId);
+      }
+    }
+    return params.toString();
+  }
+
+  async function handleExportWorkbookXlsx() {
+    if (isExportingXlsx) return;
+    setExportMenuOpen(false);
+    setIsExportingXlsx(true);
+    try {
+      const res = await fetch(`/api/admin/analytics/export?${buildVisualExportParams("xlsx")}`);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        alert(errJson?.error || "Failed to generate Excel workbook.");
+        return;
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get("Content-Disposition") || "";
+      const match = cd.match(/filename="([^"]+)"/);
+      const filename = match?.[1] || `${campaignSlug}-prize-analytics.xlsx`;
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      console.error("Excel export error:", err);
+      alert("Network error while downloading Excel report.");
+    } finally {
+      setIsExportingXlsx(false);
+    }
+  }
+
+  function handleExportVisualPdf() {
+    setExportMenuOpen(false);
+    const url = `/api/admin/analytics/export?${buildVisualExportParams("pdf")}`;
+    window.open(url, "_blank");
+  }
+
   function handleExportStoreCsv() {
+    setExportMenuOpen(false);
     if (onNavigateToExport) {
       const activeCode = selectedBranchId !== "all"
         ? selectedBranchId
@@ -473,14 +549,91 @@ export default function StorePrizeAnalytics({
             <span className="hidden sm:inline">Sync</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleExportStoreCsv}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 transition-all cursor-pointer shadow-sm"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export Store Data</span>
-          </button>
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              onClick={() => setExportMenuOpen((prev) => !prev)}
+              disabled={isExportingXlsx}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 transition-all cursor-pointer shadow-sm disabled:opacity-60"
+            >
+              {isExportingXlsx ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{isExportingXlsx ? "Building Excel..." : "Export Report"}</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${exportMenuOpen ? "rotate-180" : ""}`} />
+            </button>
+
+            {exportMenuOpen && (
+              <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-neutral-900/95 border border-white/15 shadow-2xl backdrop-blur-xl p-1.5 z-50">
+                <button
+                  type="button"
+                  onClick={handleExportWorkbookXlsx}
+                  className="w-full flex items-start gap-3 p-2.5 rounded-xl hover:bg-emerald-500/15 text-left transition-colors cursor-pointer group"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0 mt-0.5">
+                    <FileSpreadsheet className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-white group-hover:text-emerald-300 flex items-center gap-1.5">
+                      Excel Report + Charts
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-black">
+                        .XLSX
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-white/50 leading-snug mt-0.5">
+                      Native Excel charts sheet + Store Chains &amp; Branches prize matrices
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExportVisualPdf}
+                  className="w-full flex items-start gap-3 p-2.5 rounded-xl hover:bg-amber-500/15 text-left transition-colors cursor-pointer group mt-0.5"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-300 shrink-0 mt-0.5">
+                    <FileText className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-white group-hover:text-amber-300 flex items-center gap-1.5">
+                      Executive Visual Report
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-black">
+                        .PDF
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-white/50 leading-snug mt-0.5">
+                      Print-ready KPIs, Donut &amp; Bar charts + Store matrix PDF
+                    </p>
+                  </div>
+                </button>
+
+                <div className="my-1 border-t border-white/10" />
+
+                <button
+                  type="button"
+                  onClick={handleExportStoreCsv}
+                  className="w-full flex items-start gap-3 p-2.5 rounded-xl hover:bg-white/5 text-left transition-colors cursor-pointer group"
+                >
+                  <div className="w-8 h-8 rounded-lg bg-white/10 border border-white/15 flex items-center justify-center text-white/70 shrink-0 mt-0.5">
+                    <Users className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-white/90 group-hover:text-white flex items-center gap-1.5">
+                      Raw Winners List
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-white/60 font-bold">
+                        .CSV
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-white/45 leading-snug mt-0.5">
+                      Participant-level names, phones &amp; vouchers
+                    </p>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
