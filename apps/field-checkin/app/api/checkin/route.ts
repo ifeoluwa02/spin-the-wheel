@@ -130,44 +130,97 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const startedAt = Date.now();
     const bypassCache = searchParams.get("refresh") === "1";
     const photosOnly = searchParams.get("photosOnly") === "1";
     const includePhotos = searchParams.get("includePhotos") === "1";
+    const scopeParam = (searchParams.get("scope") || (photosOnly ? "photos" : "all"))
+      .trim()
+      .toLowerCase();
 
-    // On-demand lightweight photo map for the Audit Attendance Photos tab
-    if (photosOnly) {
-      const fullRecords = await getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache);
+    // 1. On-demand photo-only scope for the Audit Attendance Photos tab
+    if (scopeParam === "photos") {
+      const fullRecords = await getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache, true);
       const photos: Record<string, string> = {};
       for (const r of fullRecords) {
         if (r.photoUrl) {
           photos[r.id] = r.photoUrl;
         }
       }
-      return NextResponse.json({
+      const res = NextResponse.json({
         success: true,
+        scope: "photos",
         photos,
         date: dateStr,
         startDate: dateStr,
         endDate: endDateStr,
       });
+      res.headers.set("Server-Timing", `photos;dur=${Date.now() - startedAt}`);
+      return res;
     }
 
+    // 2. Attendance-only scope (Attendance Table, Fleet Map & Calendar Matrix — zero survey reads!)
+    if (scopeParam === "attendance") {
+      const rawRecords = await getDailyCheckIns(
+        campaignId,
+        dateStr,
+        endDateStr,
+        bypassCache,
+        includePhotos
+      );
+      const records = includePhotos ? rawRecords : rawRecords.map(stripHeavyCheckInFields);
+      const res = NextResponse.json({
+        success: true,
+        scope: "attendance",
+        records,
+        date: dateStr,
+        startDate: dateStr,
+        endDate: endDateStr,
+      });
+      res.headers.set("Server-Timing", `checkins;dur=${Date.now() - startedAt}`);
+      return res;
+    }
+
+    // 3. Surveys-only scope (Submitted Reports & Visual Analytics — zero check-in reads!)
+    if (scopeParam === "surveys") {
+      const surveys = await getDailySurveys(
+        campaignId,
+        dateStr,
+        undefined,
+        endDateStr,
+        bypassCache
+      );
+      const res = NextResponse.json({
+        success: true,
+        scope: "surveys",
+        surveys,
+        date: dateStr,
+        startDate: dateStr,
+        endDate: endDateStr,
+      });
+      res.headers.set("Server-Timing", `surveys;dur=${Date.now() - startedAt}`);
+      return res;
+    }
+
+    // 4. Legacy full scope (backward-compatible when `scope` is omitted)
     const [rawRecords, surveys] = await Promise.all([
-      getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache),
+      getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache, includePhotos),
       getDailySurveys(campaignId, dateStr, undefined, endDateStr, bypassCache),
     ]);
 
-    // Strip heavy base64 selfie blobs & breadcrumbs from bulk dashboard pulls (95%+ smaller response)
     const records = includePhotos ? rawRecords : rawRecords.map(stripHeavyCheckInFields);
 
-    return NextResponse.json({
+    const res = NextResponse.json({
       success: true,
+      scope: "all",
       records,
       surveys,
       date: dateStr,
       startDate: dateStr,
       endDate: endDateStr,
     });
+    res.headers.set("Server-Timing", `total;dur=${Date.now() - startedAt}`);
+    return res;
   } catch (err: any) {
     console.error("GET /api/checkin error:", err);
     return NextResponse.json(

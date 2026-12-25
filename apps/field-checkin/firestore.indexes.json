@@ -17,6 +17,14 @@
         { "fieldPath": "storeCode", "order": "ASCENDING" },
         { "fieldPath": "shiftDate", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "surveys",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "campaignId", "order": "ASCENDING" },
+        { "fieldPath": "shiftDate", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []
