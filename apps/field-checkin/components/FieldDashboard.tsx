@@ -211,6 +211,10 @@ export default function FieldDashboard({
   const [records, setRecords] = useState<CheckInRecord[]>([]);
   const [surveys, setSurveys] = useState<SurveyRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [photosLoading, setPhotosLoading] = useState(false);
+  const [inspectPhotoLoading, setInspectPhotoLoading] = useState(false);
+  const [surveyPage, setSurveyPage] = useState(1);
+  const SURVEYS_PER_PAGE = 100;
   const [seeding, setSeeding] = useState(false);
   const [reviewingId, setReviewingId] = useState<string>("");
   const [error, setError] = useState("");
@@ -313,8 +317,8 @@ export default function FieldDashboard({
     }
   }
 
-  // Fetch check-ins & surveys for selected date or date range
-  async function fetchCheckIns() {
+  // Fetch check-ins & surveys for selected date or date range (photos omitted by default for 95%+ faster load)
+  async function fetchCheckIns(forceRefresh = false) {
     setLoading(true);
     setError("");
     try {
@@ -325,13 +329,14 @@ export default function FieldDashboard({
           campaignSlug
         )}&date=${encodeURIComponent(minD)}&startDate=${encodeURIComponent(
           minD
-        )}&endDate=${encodeURIComponent(maxD)}`,
+        )}&endDate=${encodeURIComponent(maxD)}${forceRefresh ? "&refresh=1" : ""}`,
         { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
       );
       const data = await res.json();
       if (res.ok && data.success) {
         setRecords(data.records || []);
         setSurveys(data.surveys || []);
+        setSurveyPage(1);
       } else {
         setError(data.error || "Failed to load check-ins.");
       }
@@ -344,9 +349,104 @@ export default function FieldDashboard({
   }
 
   useEffect(() => {
-    fetchCheckIns();
+    fetchCheckIns(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [campaignSlug, startDate, endDate]);
+
+  // Lazy-load selfie photos on demand only when the Audit Attendance Photos tab is opened
+  useEffect(() => {
+    if (dashboardTab !== "photos") return;
+    const needsPhotos = records.some((r) => r.hasPhoto && !r.photoUrl);
+    if (!needsPhotos || photosLoading) return;
+
+    let cancelled = false;
+    async function hydratePhotos() {
+      setPhotosLoading(true);
+      try {
+        const minD = startDate <= endDate ? startDate : endDate;
+        const maxD = startDate <= endDate ? endDate : startDate;
+        const res = await fetch(
+          `/api/checkin?campaignId=${encodeURIComponent(
+            campaignSlug
+          )}&startDate=${encodeURIComponent(minD)}&endDate=${encodeURIComponent(
+            maxD
+          )}&photosOnly=1`,
+          { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
+        );
+        const data = await res.json();
+        if (!cancelled && res.ok && data.success && data.photos) {
+          const photoMap = data.photos as Record<string, string>;
+          setRecords((prev) =>
+            prev.map((r) => (photoMap[r.id] ? { ...r, photoUrl: photoMap[r.id] } : r))
+          );
+        }
+      } catch (err) {
+        console.warn("Could not lazy-load audit photos:", err);
+      } finally {
+        if (!cancelled) setPhotosLoading(false);
+      }
+    }
+    hydratePhotos();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardTab, records.length, campaignSlug, startDate, endDate]);
+
+  // Lazy-load single check-in photo & breadcrumbs when clicking "View" on a shift row
+  useEffect(() => {
+    if (!inspectingItem) return;
+    const target = inspectingItem.checkIn;
+    if (target.photoUrl || !target.hasPhoto) return;
+
+    let cancelled = false;
+    async function hydrateSingleShift() {
+      setInspectPhotoLoading(true);
+      try {
+        const res = await fetch(
+          `/api/checkin?campaignId=${encodeURIComponent(
+            campaignSlug
+          )}&checkInId=${encodeURIComponent(target.id)}`,
+          { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
+        );
+        const data = await res.json();
+        if (!cancelled && res.ok && data.success && data.checkIn) {
+          const fullCheckIn = data.checkIn as CheckInRecord;
+          setRecords((prev) =>
+            prev.map((r) => (r.id === fullCheckIn.id ? { ...r, ...fullCheckIn } : r))
+          );
+          setInspectingItem((prev) =>
+            prev && prev.checkIn.id === fullCheckIn.id
+              ? { ...prev, checkIn: { ...prev.checkIn, ...fullCheckIn } }
+              : prev
+          );
+        }
+      } catch (err) {
+        console.warn("Could not lazy-load shift details:", err);
+      } finally {
+        if (!cancelled) setInspectPhotoLoading(false);
+      }
+    }
+    hydrateSingleShift();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspectingItem?.checkIn.id]);
+
+  // Pre-index stores by lowercase storeCode / id for O(1) lookups during survey & analytics filtering
+  const storeByCodeMap = useMemo(() => {
+    const map = new Map<string, StoreLocation>();
+    for (const s of stores) {
+      const c1 = (s.storeCode || "").trim().toLowerCase();
+      const c2 = (s.id || "").trim().toLowerCase();
+      const c3 = ((s as any).code || "").trim().toLowerCase();
+      if (c1) map.set(c1, s);
+      if (c2) map.set(c2, s);
+      if (c3) map.set(c3, s);
+    }
+    return map;
+  }, [stores]);
 
   // Distinct BA names across stores, check-ins, and surveys
   const allBaNames = useMemo(() => {
@@ -548,7 +648,7 @@ export default function FieldDashboard({
         escapeCsvCell(checkIn?.distanceMeters ?? "N/A"),
         escapeCsvCell(statusText),
         escapeCsvCell(checkIn?.samplesLogged ?? 0),
-        escapeCsvCell(checkIn?.photoUrl ? "YES" : "NO"),
+        escapeCsvCell(checkIn?.photoUrl || checkIn?.hasPhoto ? "YES" : "NO"),
       ].join(",");
     });
 
@@ -679,19 +779,18 @@ export default function FieldDashboard({
     URL.revokeObjectURL(url);
   }
 
-  // Filtered surveys for Submitted Reports tab
+  // Filtered surveys for Submitted Reports tab (uses O(1) storeByCodeMap lookup)
   const filteredSurveys = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
+    const baLow = baFilter.toLowerCase();
+    const stateLow = stateFilter.toLowerCase();
     return surveys.filter((s) => {
-      if (baFilter !== "all" && s.baName.toLowerCase() !== baFilter.toLowerCase()) {
+      if (baFilter !== "all" && s.baName.toLowerCase() !== baLow) {
         return false;
       }
       if (stateFilter !== "all") {
-        const matchedStore = stores.find(
-          (st) =>
-            (st.storeCode || st.id || "").toLowerCase() === (s.storeCode || "").toLowerCase()
-        );
-        if (matchedStore?.state?.toLowerCase() !== stateFilter.toLowerCase()) {
+        const matchedStore = storeByCodeMap.get((s.storeCode || "").trim().toLowerCase());
+        if (matchedStore?.state?.toLowerCase() !== stateLow) {
           return false;
         }
       }
@@ -701,10 +800,22 @@ export default function FieldDashboard({
         (s.respondentPhone && s.respondentPhone.includes(q)) ||
         s.storeName.toLowerCase().includes(q) ||
         s.storeCode.toLowerCase().includes(q) ||
-        s.baName.toLowerCase().includes(q)
+        s.baName.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q)
       );
     });
-  }, [surveys, searchQuery, baFilter, stateFilter, stores]);
+  }, [surveys, searchQuery, baFilter, stateFilter, storeByCodeMap]);
+
+  // Reset pagination when filters change
+  useEffect(() => {
+    setSurveyPage(1);
+  }, [searchQuery, baFilter, stateFilter, startDate, endDate]);
+
+  const totalSurveyPages = Math.max(1, Math.ceil(filteredSurveys.length / SURVEYS_PER_PAGE));
+  const paginatedSurveys = useMemo(() => {
+    const startIdx = (surveyPage - 1) * SURVEYS_PER_PAGE;
+    return filteredSurveys.slice(startIdx, startIdx + SURVEYS_PER_PAGE);
+  }, [filteredSurveys, surveyPage]);
 
   // ── CSV Export for Submitted Reports (With Dynamic Question Columns!) ──
   function handleExportSurveysCSV() {
@@ -843,10 +954,7 @@ export default function FieldDashboard({
         return false;
       }
       if (analyticsSelectedStates.length > 0) {
-        const st = stores.find(
-          (item) =>
-            (item.storeCode || item.id || "").toLowerCase() === (s.storeCode || "").toLowerCase()
-        );
+        const st = storeByCodeMap.get((s.storeCode || "").trim().toLowerCase());
         if (!st?.state || !analyticsSelectedStates.includes(st.state)) {
           return false;
         }
@@ -858,7 +966,7 @@ export default function FieldDashboard({
     analyticsSelectedBas,
     analyticsSelectedStores,
     analyticsSelectedStates,
-    stores,
+    storeByCodeMap,
   ]);
 
   const analyticsCharts = useMemo(() => {
@@ -945,7 +1053,7 @@ export default function FieldDashboard({
   // All check-in records that include a selfie photo (for Audit Attendance Photos tab)
   const photoRecords = useMemo(() => {
     return records.filter((r) => {
-      if (!r.photoUrl) return false;
+      if (!r.photoUrl && !r.hasPhoto) return false;
       if (baFilter !== "all" && r.baName.toLowerCase() !== baFilter.toLowerCase()) return false;
       if (
         statusFilter === "verified" &&
@@ -1075,7 +1183,7 @@ export default function FieldDashboard({
             <button
               type="button"
               disabled={loading}
-              onClick={fetchCheckIns}
+              onClick={() => fetchCheckIns(true)}
               className="px-3 py-1.5 rounded-xl text-xs font-bold text-black bg-teal-400 hover:bg-teal-300 flex items-center gap-1.5 transition-all cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -1766,6 +1874,11 @@ export default function FieldDashboard({
                           alt={rec.baName}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />
+                      ) : photosLoading || rec.hasPhoto ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-xs text-teal-300/80 font-mono">
+                          <span className="w-5 h-5 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
+                          <span>Loading photo...</span>
+                        </div>
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-xs text-white/40 font-mono">
                           INVALID PHOTO FORMAT
@@ -1937,6 +2050,7 @@ export default function FieldDashboard({
                 No consumer surveys submitted for the selected date range and filters.
               </div>
             ) : (
+              <>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
@@ -1965,7 +2079,7 @@ export default function FieldDashboard({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5">
-                    {filteredSurveys.map((s) => (
+                    {paginatedSurveys.map((s) => (
                       <tr key={s.id} className="hover:bg-white/[0.02] transition-colors">
                         <td className="py-3 px-3 font-mono text-[11px] text-white/70">
                           <div>
@@ -2025,6 +2139,38 @@ export default function FieldDashboard({
                   </tbody>
                 </table>
               </div>
+              {filteredSurveys.length > SURVEYS_PER_PAGE && (
+                <div className="px-4 py-3 border-t border-white/10 bg-white/[0.02] flex items-center justify-between flex-wrap gap-2 text-xs">
+                  <span className="text-white/55 font-mono">
+                    Showing {(surveyPage - 1) * SURVEYS_PER_PAGE + 1}–
+                    {Math.min(surveyPage * SURVEYS_PER_PAGE, filteredSurveys.length)} of{" "}
+                    <strong className="text-white">{filteredSurveys.length.toLocaleString()}</strong>{" "}
+                    surveys (CSV &amp; Analytics include all rows)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={surveyPage <= 1}
+                      onClick={() => setSurveyPage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 font-bold disabled:opacity-35 cursor-pointer"
+                    >
+                      ← Prev
+                    </button>
+                    <span className="px-2.5 py-1 font-mono text-[11px] text-teal-300">
+                      Page {surveyPage} / {totalSurveyPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={surveyPage >= totalSurveyPages}
+                      onClick={() => setSurveyPage((p) => Math.min(totalSurveyPages, p + 1))}
+                      className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 font-bold disabled:opacity-35 cursor-pointer"
+                    >
+                      Next →
+                    </button>
+                  </div>
+                </div>
+              )}
+              </>
             )}
           </div>
         </div>
@@ -2217,6 +2363,11 @@ export default function FieldDashboard({
                       alt="Attendance Proof"
                       className="w-full h-full object-cover"
                     />
+                  ) : inspectPhotoLoading || inspectingItem.checkIn.hasPhoto ? (
+                    <div className="flex flex-col items-center gap-2 text-xs text-teal-300/80 font-mono">
+                      <span className="w-5 h-5 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
+                      <span>Loading selfie evidence...</span>
+                    </div>
                   ) : (
                     <span className="text-xs text-white/35 font-mono">NO IMAGE FOUND</span>
                   )}

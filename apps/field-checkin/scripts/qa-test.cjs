@@ -17,6 +17,7 @@ try {
       path.join(projectRoot, "lib/auth.ts"),
       path.join(projectRoot, "lib/survey-templates.ts"),
       path.join(projectRoot, "lib/backup-utils.ts"),
+      path.join(projectRoot, "lib/query-perf.ts"),
       "--outDir",
       outDir,
       "--module",
@@ -74,6 +75,11 @@ try {
     parseServiceAccountJson,
     sanitizeCheckInsForBackup,
   } = require(path.join(outDir, "backup-utils.js"));
+  const {
+    enumerateDateRange,
+    stripHeavyCheckInFields,
+    InMemoryTtlCache,
+  } = require(path.join(outDir, "query-perf.js"));
   const zlib = require("node:zlib");
 
   const results = [];
@@ -553,6 +559,66 @@ try {
     assert.equal("photoUrl" in compact[0], false);
     assert.equal(compact[0].photoSha256, "abc123");
     assert.equal(compact[0].photoOmittedForSize, true);
+  });
+
+  // ── 7. DASHBOARD RANGE LOADING & QUERY PERFORMANCE QA ──
+  test("Query Perf", "Enumerates inclusive YYYY-MM-DD date ranges without timezone drift and enforces maxDays", () => {
+    const week = enumerateDateRange("2026-12-01", "2026-12-07", 31);
+    assert.equal(week.length, 7);
+    assert.equal(week[0], "2026-12-01");
+    assert.equal(week[6], "2026-12-07");
+
+    const crossMonth = enumerateDateRange("2026-11-29", "2026-12-02", 31);
+    assert.deepEqual(crossMonth, ["2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02"]);
+
+    assert.deepEqual(enumerateDateRange("2026-12-10", "2026-12-01", 31), []);
+    assert.deepEqual(enumerateDateRange("2026-01-01", "2026-03-01", 31), []);
+  });
+
+  test("Query Perf", "Strips heavy base64 photoUrl and breadcrumbs while preserving hasPhoto flag", () => {
+    const stripped = stripHeavyCheckInFields({
+      id: "chk-1",
+      campaignId: "molfix",
+      storeCode: "hosp-1",
+      storeName: "General Hospital",
+      baName: "Amina",
+      baPhone: "0803",
+      shiftDate: "2026-12-25",
+      checkInTime: "2026-12-25T08:00:00.000Z",
+      checkInLat: 6.5,
+      checkInLng: 3.3,
+      targetLat: 6.5,
+      targetLng: 3.3,
+      distanceMeters: 12,
+      status: "verified",
+      photoUrl: "data:image/jpeg;base64," + "A".repeat(2000),
+      breadcrumbs: [{ timestamp: 1, lat: 6.5, lng: 3.3, distanceMeters: 12, inside: true }],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    assert.equal("photoUrl" in stripped, false);
+    assert.equal("breadcrumbs" in stripped, false);
+    assert.equal(stripped.hasPhoto, true);
+
+    const noPhoto = stripHeavyCheckInFields({
+      ...stripped,
+      hasPhoto: undefined,
+    });
+    assert.equal(noPhoto.hasPhoto, false);
+  });
+
+  test("Query Perf", "InMemoryTtlCache caches values, invalidates by prefix, and expires entries", () => {
+    const cache = new InMemoryTtlCache(10);
+    cache.set("molfix::2026-12-01::2026-12-07", [1, 2, 3], 10_000);
+    cache.set("pz::2026-12-01::2026-12-07", [4, 5], 10_000);
+    assert.deepEqual(cache.get("molfix::2026-12-01::2026-12-07"), [1, 2, 3]);
+
+    cache.invalidatePrefix("molfix::");
+    assert.equal(cache.get("molfix::2026-12-01::2026-12-07"), undefined);
+    assert.deepEqual(cache.get("pz::2026-12-01::2026-12-07"), [4, 5]);
+
+    cache.set("expired-key", [9], -5);
+    assert.equal(cache.get("expired-key"), undefined);
   });
 
   const passed = results.filter((r) => r.passed).length;

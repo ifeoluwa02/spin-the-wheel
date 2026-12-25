@@ -17,6 +17,7 @@ import {
   generateRespondentId,
   sanitizeClientRequestId,
 } from "./survey-templates";
+import { enumerateDateRange, InMemoryTtlCache } from "./query-perf";
 import type {
   CheckInRecord,
   CheckOutSubmitPayload,
@@ -29,6 +30,21 @@ import type {
 const COLLECTION_NAME = "checkins";
 const SURVEYS_COLLECTION = "surveys";
 const SUPERADMIN_CONFIG_DOC_ID = "_admin_config_";
+const QUERY_CACHE_TTL_MS = 30_000; // 30s server-side cache for repeated range pulls
+
+const checkInsRangeCache = new InMemoryTtlCache<CheckInRecord[]>(120);
+const surveysRangeCache = new InMemoryTtlCache<SurveyRecord[]>(120);
+
+export function invalidateCampaignQueryCache(campaignId?: string): void {
+  if (!campaignId) {
+    checkInsRangeCache.clear();
+    surveysRangeCache.clear();
+    return;
+  }
+  const prefix = `${campaignId.trim().toLowerCase()}::`;
+  checkInsRangeCache.invalidatePrefix(prefix);
+  surveysRangeCache.invalidatePrefix(prefix);
+}
 
 export interface SuperAdminConfig {
   username: string;
@@ -550,48 +566,114 @@ export async function getCheckInById(checkInId: string): Promise<CheckInRecord |
 }
 
 /**
- * Retrieves all check-in records for a campaign on a given date (for supervisor dashboard).
+ * Retrieves all check-in records for a campaign on a given date or date range.
+ * Optimization:
+ * 1. Checks 30s server-side TTL cache (unless `bypassCache` is true).
+ * 2. Pushes `shiftDate >= minDate && shiftDate <= maxDate` into Firestore first.
+ * 3. If the composite index is not yet built, fans out parallel per-day equality queries
+ *    (`where("campaignId", "==", ...) + where("shiftDate", "==", day)`) for ranges <= 31 days
+ *    so Firestore's Zigzag Merge Join only reads documents inside the requested window.
  */
 export async function getDailyCheckIns(
   campaignId: string,
   dateStr?: string,
-  endDateStr?: string
+  endDateStr?: string,
+  bypassCache = false
 ): Promise<CheckInRecord[]> {
+  const cleanCampaign = campaignId.trim().toLowerCase();
   const targetDate = dateStr || getTodayDateStr();
   const isRange = Boolean(endDateStr && endDateStr !== targetDate);
   const minDate = isRange && endDateStr! < targetDate ? endDateStr! : targetDate;
   const maxDate = isRange && endDateStr! > targetDate ? endDateStr! : targetDate;
 
+  const cacheKey = `${cleanCampaign}::${minDate}::${maxDate}`;
+  if (!bypassCache) {
+    const cached = checkInsRangeCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  let result: CheckInRecord[] = [];
+
   if (isRange) {
+    // 1. Try Firestore indexed range query (1 RPC)
     try {
-      const qRange = query(
+      const qIndexedRange = query(
         collection(db, COLLECTION_NAME),
-        where("campaignId", "==", campaignId)
+        where("campaignId", "==", cleanCampaign),
+        where("shiftDate", ">=", minDate),
+        where("shiftDate", "<=", maxDate)
       );
-      const snap = await getDocs(qRange);
-      const records = snap.docs
+      const snap = await getDocs(qIndexedRange);
+      result = snap.docs
         .map((d) => ({
           ...(d.data() as CheckInRecord),
           id: d.id,
         }))
-        .filter((r) => r.shiftDate >= minDate && r.shiftDate <= maxDate);
-      return records.sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
-    } catch (errRange) {
-      console.error("Failed to fetch range checkins:", errRange);
-      return [];
+        .sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
+    } catch {
+      // 2. Zero-index fallback for <= 31 days: parallel per-day equality queries (Firestore Zigzag Merge Join)
+      const days = enumerateDateRange(minDate, maxDate, 31);
+      if (days.length > 0) {
+        try {
+          const snaps = await Promise.all(
+            days.map((day) =>
+              getDocs(
+                query(
+                  collection(db, COLLECTION_NAME),
+                  where("campaignId", "==", cleanCampaign),
+                  where("shiftDate", "==", day)
+                )
+              )
+            )
+          );
+          const merged: CheckInRecord[] = [];
+          for (const s of snaps) {
+            for (const d of s.docs) {
+              merged.push({ ...(d.data() as CheckInRecord), id: d.id });
+            }
+          }
+          result = merged.sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
+        } catch (errDayFanout) {
+          console.warn("Per-day checkins fanout failed, falling back to campaign query:", errDayFanout);
+        }
+      }
+
+      // 3. Final fallback for > 31 days without composite index
+      if (result.length === 0 && days.length === 0) {
+        try {
+          const qRange = query(
+            collection(db, COLLECTION_NAME),
+            where("campaignId", "==", cleanCampaign)
+          );
+          const snap = await getDocs(qRange);
+          result = snap.docs
+            .map((d) => ({
+              ...(d.data() as CheckInRecord),
+              id: d.id,
+            }))
+            .filter((r) => r.shiftDate >= minDate && r.shiftDate <= maxDate)
+            .sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
+        } catch (errRange) {
+          console.error("Failed to fetch range checkins:", errRange);
+          return [];
+        }
+      }
     }
+
+    checkInsRangeCache.set(cacheKey, result, QUERY_CACHE_TTL_MS);
+    return result;
   }
 
   try {
     const q = query(
       collection(db, COLLECTION_NAME),
-      where("campaignId", "==", campaignId),
+      where("campaignId", "==", cleanCampaign),
       where("shiftDate", "==", targetDate),
       orderBy("checkInTime", "desc")
     );
 
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({
+    result = snap.docs.map((d) => ({
       ...(d.data() as CheckInRecord),
       id: d.id,
     }));
@@ -599,20 +681,24 @@ export async function getDailyCheckIns(
     try {
       const qFallback = query(
         collection(db, COLLECTION_NAME),
-        where("campaignId", "==", campaignId),
+        where("campaignId", "==", cleanCampaign),
         where("shiftDate", "==", targetDate)
       );
       const snap = await getDocs(qFallback);
-      const records = snap.docs.map((d) => ({
-        ...(d.data() as CheckInRecord),
-        id: d.id,
-      }));
-      return records.sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
+      result = snap.docs
+        .map((d) => ({
+          ...(d.data() as CheckInRecord),
+          id: d.id,
+        }))
+        .sort((a, b) => (b.checkInTime || "").localeCompare(a.checkInTime || ""));
     } catch (err2) {
       console.error("Failed to fetch daily checkins:", err2);
       return [];
     }
   }
+
+  checkInsRangeCache.set(cacheKey, result, QUERY_CACHE_TTL_MS);
+  return result;
 }
 
 /**
@@ -767,65 +853,144 @@ export async function recordSurvey(
 }
 
 /**
- * Retrieves survey submissions for a campaign on a given date (and optionally filtered by checkInId).
+ * Retrieves survey submissions for a campaign on a given date or date range.
+ * Optimization:
+ * 1. Checks 30s server-side TTL cache (unless `bypassCache` is true).
+ * 2. Pushes `shiftDate >= minDate && shiftDate <= maxDate` into Firestore first, with a
+ *    zero-index per-day equality fanout fallback for <= 31 days (avoids full-history scans).
+ * 3. Removes the redundant double-scan of `checkins` when 0 surveys exist for a date range.
  */
 export async function getDailySurveys(
   campaignId: string,
   dateStr?: string,
   checkInId?: string,
-  endDateStr?: string
+  endDateStr?: string,
+  bypassCache = false
 ): Promise<SurveyRecord[]> {
+  const cleanCampaign = campaignId.trim().toLowerCase();
   const targetDate = dateStr || getTodayDateStr();
   const isRange = Boolean(endDateStr && endDateStr !== targetDate);
   const minDate = isRange && endDateStr! < targetDate ? endDateStr! : targetDate;
   const maxDate = isRange && endDateStr! > targetDate ? endDateStr! : targetDate;
 
-  try {
-    const q = isRange
-      ? query(collection(db, SURVEYS_COLLECTION), where("campaignId", "==", campaignId))
-      : query(
-          collection(db, SURVEYS_COLLECTION),
-          where("campaignId", "==", campaignId),
-          where("shiftDate", "==", targetDate)
-        );
-    const snap = await getDocs(q);
-    const list = snap.docs
-      .map((d) => ({
-        ...(d.data() as SurveyRecord),
-        id: d.id,
-      }))
-      .filter((s) => !isRange || (s.shiftDate >= minDate && s.shiftDate <= maxDate));
-    const filtered = checkInId ? list.filter((s) => s.checkInId === checkInId) : list;
-    if (filtered.length > 0) {
-      return filtered.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    }
-  } catch {
-    // Fallback below: read embedded surveys from checkins collection
+  const cacheKey = `${cleanCampaign}::${minDate}::${maxDate}`;
+  if (!bypassCache && !checkInId) {
+    const cached = surveysRangeCache.get(cacheKey);
+    if (cached) return cached;
   }
 
-  try {
-    if (checkInId) {
-      const checkInSnap = await getDoc(doc(db, COLLECTION_NAME, checkInId));
-      if (checkInSnap.exists() && Array.isArray(checkInSnap.data()?.surveys)) {
-        return (checkInSnap.data().surveys as SurveyRecord[]).sort(
-          (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
-        );
+  let list: SurveyRecord[] = [];
+
+  if (checkInId) {
+    // Fast targeted lookup for a single BA shift
+    try {
+      const qShift = query(
+        collection(db, SURVEYS_COLLECTION),
+        where("checkInId", "==", checkInId)
+      );
+      const snap = await getDocs(qShift);
+      return snap.docs
+        .map((d) => ({
+          ...(d.data() as SurveyRecord),
+          id: d.id,
+        }))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    } catch {
+      // Fall through to campaign+date query below
+    }
+  }
+
+  if (isRange) {
+    // 1. Try Firestore indexed date-range query (1 RPC)
+    try {
+      const qIndexedRange = query(
+        collection(db, SURVEYS_COLLECTION),
+        where("campaignId", "==", cleanCampaign),
+        where("shiftDate", ">=", minDate),
+        where("shiftDate", "<=", maxDate)
+      );
+      const snap = await getDocs(qIndexedRange);
+      list = snap.docs
+        .map((d) => ({
+          ...(d.data() as SurveyRecord),
+          id: d.id,
+        }))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    } catch {
+      // 2. Zero-index fallback for <= 31 days: parallel per-day equality queries (Firestore Zigzag Merge Join)
+      const days = enumerateDateRange(minDate, maxDate, 31);
+      if (days.length > 0) {
+        try {
+          const snaps = await Promise.all(
+            days.map((day) =>
+              getDocs(
+                query(
+                  collection(db, SURVEYS_COLLECTION),
+                  where("campaignId", "==", cleanCampaign),
+                  where("shiftDate", "==", day)
+                )
+              )
+            )
+          );
+          const merged: SurveyRecord[] = [];
+          for (const s of snaps) {
+            for (const d of s.docs) {
+              merged.push({ ...(d.data() as SurveyRecord), id: d.id });
+            }
+          }
+          list = merged.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        } catch (errDayFanout) {
+          console.warn("Per-day surveys fanout failed, falling back to campaign query:", errDayFanout);
+        }
       }
+
+      // 3. Final fallback for > 31 days without composite index
+      if (list.length === 0 && days.length === 0) {
+        try {
+          const qAll = query(
+            collection(db, SURVEYS_COLLECTION),
+            where("campaignId", "==", cleanCampaign)
+          );
+          const snap = await getDocs(qAll);
+          list = snap.docs
+            .map((d) => ({
+              ...(d.data() as SurveyRecord),
+              id: d.id,
+            }))
+            .filter((s) => s.shiftDate >= minDate && s.shiftDate <= maxDate)
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        } catch (errRange) {
+          console.error("Failed to fetch range surveys:", errRange);
+          return [];
+        }
+      }
+    }
+  } else {
+    try {
+      const qSingle = query(
+        collection(db, SURVEYS_COLLECTION),
+        where("campaignId", "==", cleanCampaign),
+        where("shiftDate", "==", targetDate)
+      );
+      const snap = await getDocs(qSingle);
+      list = snap.docs
+        .map((d) => ({
+          ...(d.data() as SurveyRecord),
+          id: d.id,
+        }))
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    } catch (errSingle) {
+      console.error("Failed to fetch daily surveys:", errSingle);
       return [];
     }
-
-    const dailyCheckIns = await getDailyCheckIns(campaignId, minDate, maxDate);
-    const allEmbedded: SurveyRecord[] = [];
-    for (const rec of dailyCheckIns) {
-      const arr = (rec as any).surveys;
-      if (Array.isArray(arr)) {
-        allEmbedded.push(...arr);
-      }
-    }
-    return allEmbedded.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  } catch {
-    return [];
   }
+
+  if (!checkInId) {
+    surveysRangeCache.set(cacheKey, list, QUERY_CACHE_TTL_MS);
+    return list;
+  }
+
+  return list.filter((s) => s.checkInId === checkInId);
 }
 
 export async function getAllCampaigns(): Promise<Campaign[]> {

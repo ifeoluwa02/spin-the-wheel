@@ -115,6 +115,7 @@ export interface CheckInRecord {
   distanceMeters: number;
   status: CheckInStatus;
   photoUrl?: string; // Morning selfie or storefront proof
+  hasPhoto?: boolean; // Lightweight indicator when photoUrl is omitted from bulk range queries
   photoSha256?: string; // Server-computed SHA-256 integrity hash of photo evidence
   isSimulated?: boolean;
   spoofRisk?: SpoofRisk;
