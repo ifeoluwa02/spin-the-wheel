@@ -12,7 +12,9 @@ import {
   recordSurvey,
   getDailySurveys,
   getTodayDateStr,
+  invalidateCampaignQueryCache,
 } from "@/lib/repository";
+import { stripHeavyCheckInFields } from "@/lib/query-perf";
 import {
   verifyPassword,
   createSessionToken,
@@ -128,10 +130,36 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const [records, surveys] = await Promise.all([
-      getDailyCheckIns(campaignId, dateStr, endDateStr),
-      getDailySurveys(campaignId, dateStr, undefined, endDateStr),
+    const bypassCache = searchParams.get("refresh") === "1";
+    const photosOnly = searchParams.get("photosOnly") === "1";
+    const includePhotos = searchParams.get("includePhotos") === "1";
+
+    // On-demand lightweight photo map for the Audit Attendance Photos tab
+    if (photosOnly) {
+      const fullRecords = await getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache);
+      const photos: Record<string, string> = {};
+      for (const r of fullRecords) {
+        if (r.photoUrl) {
+          photos[r.id] = r.photoUrl;
+        }
+      }
+      return NextResponse.json({
+        success: true,
+        photos,
+        date: dateStr,
+        startDate: dateStr,
+        endDate: endDateStr,
+      });
+    }
+
+    const [rawRecords, surveys] = await Promise.all([
+      getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache),
+      getDailySurveys(campaignId, dateStr, undefined, endDateStr, bypassCache),
     ]);
+
+    // Strip heavy base64 selfie blobs & breadcrumbs from bulk dashboard pulls (95%+ smaller response)
+    const records = includePhotos ? rawRecords : rawRecords.map(stripHeavyCheckInFields);
+
     return NextResponse.json({
       success: true,
       records,
@@ -415,6 +443,7 @@ export async function POST(request: NextRequest) {
       };
 
       const { checkIn: created, alreadyExisted } = await recordCheckIn(record);
+      invalidateCampaignQueryCache(cleanCampaignId);
 
       const shiftToken = createSessionToken({
         role: "ba",
@@ -492,6 +521,7 @@ export async function POST(request: NextRequest) {
         accuracy: typeof accuracy === "number" ? Math.round(accuracy) : undefined,
         notes: notes !== undefined ? sanitizeInputText(notes, 2000) : undefined,
       });
+      invalidateCampaignQueryCache(updated.campaignId);
       return NextResponse.json({ success: true, checkIn: updated });
     }
 
@@ -707,6 +737,8 @@ export async function POST(request: NextRequest) {
         campaign
       );
 
+      invalidateCampaignQueryCache(shiftRecord.campaignId || cleanCampaignId);
+
       return NextResponse.json({
         success: true,
         survey,
@@ -746,6 +778,7 @@ export async function POST(request: NextRequest) {
         reviewedBy: sanitizeInputText(session.username, 120),
         reviewNote: reviewNote ? sanitizeInputText(reviewNote, 1000) : undefined,
       });
+      invalidateCampaignQueryCache(updated.campaignId || campaignId);
 
       return NextResponse.json({
         success: true,
