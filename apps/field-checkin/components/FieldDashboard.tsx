@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import type {
   Campaign,
   StoreLocation,
@@ -211,10 +211,17 @@ export default function FieldDashboard({
   const [records, setRecords] = useState<CheckInRecord[]>([]);
   const [surveys, setSurveys] = useState<SurveyRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [surveysLoading, setSurveysLoading] = useState(false);
   const [photosLoading, setPhotosLoading] = useState(false);
   const [inspectPhotoLoading, setInspectPhotoLoading] = useState(false);
   const [surveyPage, setSurveyPage] = useState(1);
   const SURVEYS_PER_PAGE = 100;
+  const loadedScopesRef = useRef<{
+    rangeKey: string;
+    attendance: boolean;
+    surveys: boolean;
+    photos: boolean;
+  }>({ rangeKey: "", attendance: false, surveys: false, photos: false });
   const [seeding, setSeeding] = useState(false);
   const [reviewingId, setReviewingId] = useState<string>("");
   const [error, setError] = useState("");
@@ -317,81 +324,107 @@ export default function FieldDashboard({
     }
   }
 
-  // Fetch check-ins & surveys for selected date or date range (photos omitted by default for 95%+ faster load)
-  async function fetchCheckIns(forceRefresh = false) {
-    setLoading(true);
+  // Fetch ONLY the requested tab's scope ("attendance" | "surveys" | "photos") on demand
+  async function fetchScopeData(
+    scope: "attendance" | "surveys" | "photos",
+    forceRefresh = false
+  ) {
+    const minD = startDate <= endDate ? startDate : endDate;
+    const maxD = startDate <= endDate ? endDate : startDate;
+    const rangeKey = `${campaignSlug}::${minD}::${maxD}`;
+
+    if (loadedScopesRef.current.rangeKey !== rangeKey) {
+      loadedScopesRef.current = { rangeKey, attendance: false, surveys: false, photos: false };
+    }
+    if (!forceRefresh && loadedScopesRef.current[scope]) {
+      return;
+    }
+
     setError("");
+    if (scope === "attendance") setLoading(true);
+    if (scope === "surveys") setSurveysLoading(true);
+    if (scope === "photos") setPhotosLoading(true);
+
     try {
-      const minD = startDate <= endDate ? startDate : endDate;
-      const maxD = startDate <= endDate ? endDate : startDate;
       const res = await fetch(
         `/api/checkin?campaignId=${encodeURIComponent(
           campaignSlug
         )}&date=${encodeURIComponent(minD)}&startDate=${encodeURIComponent(
           minD
-        )}&endDate=${encodeURIComponent(maxD)}${forceRefresh ? "&refresh=1" : ""}`,
+        )}&endDate=${encodeURIComponent(maxD)}&scope=${scope}${forceRefresh ? "&refresh=1" : ""}`,
         { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
       );
       const data = await res.json();
       if (res.ok && data.success) {
-        setRecords(data.records || []);
-        setSurveys(data.surveys || []);
-        setSurveyPage(1);
-      } else {
-        setError(data.error || "Failed to load check-ins.");
-      }
-    } catch (err: any) {
-      console.error("Fetch checkins error:", err);
-      setError("Network error. Could not load records.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    fetchCheckIns(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [campaignSlug, startDate, endDate]);
-
-  // Lazy-load selfie photos on demand only when the Audit Attendance Photos tab is opened
-  useEffect(() => {
-    if (dashboardTab !== "photos") return;
-    const needsPhotos = records.some((r) => r.hasPhoto && !r.photoUrl);
-    if (!needsPhotos || photosLoading) return;
-
-    let cancelled = false;
-    async function hydratePhotos() {
-      setPhotosLoading(true);
-      try {
-        const minD = startDate <= endDate ? startDate : endDate;
-        const maxD = startDate <= endDate ? endDate : startDate;
-        const res = await fetch(
-          `/api/checkin?campaignId=${encodeURIComponent(
-            campaignSlug
-          )}&startDate=${encodeURIComponent(minD)}&endDate=${encodeURIComponent(
-            maxD
-          )}&photosOnly=1`,
-          { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
-        );
-        const data = await res.json();
-        if (!cancelled && res.ok && data.success && data.photos) {
+        if (scope === "attendance") {
+          setRecords(data.records || []);
+          loadedScopesRef.current.attendance = true;
+          loadedScopesRef.current.photos = false;
+        } else if (scope === "surveys") {
+          setSurveys(data.surveys || []);
+          setSurveyPage(1);
+          loadedScopesRef.current.surveys = true;
+        } else if (scope === "photos" && data.photos) {
           const photoMap = data.photos as Record<string, string>;
           setRecords((prev) =>
             prev.map((r) => (photoMap[r.id] ? { ...r, photoUrl: photoMap[r.id] } : r))
           );
+          loadedScopesRef.current.photos = true;
         }
-      } catch (err) {
-        console.warn("Could not lazy-load audit photos:", err);
-      } finally {
-        if (!cancelled) setPhotosLoading(false);
+      } else {
+        setError(data.error || "Failed to load records.");
       }
+    } catch (err: any) {
+      console.error(`Fetch ${scope} error:`, err);
+      setError("Network error. Could not load records.");
+    } finally {
+      if (scope === "attendance") setLoading(false);
+      if (scope === "surveys") setSurveysLoading(false);
+      if (scope === "photos") setPhotosLoading(false);
     }
-    hydratePhotos();
-    return () => {
-      cancelled = true;
-    };
+  }
+
+  // Triggered when the date range or campaign changes: reset stale flags and fetch ONLY the currently active tab
+  async function loadActiveTabStatistics(forceRefresh = false) {
+    const minD = startDate <= endDate ? startDate : endDate;
+    const maxD = startDate <= endDate ? endDate : startDate;
+    const rangeKey = `${campaignSlug}::${minD}::${maxD}`;
+
+    if (forceRefresh || loadedScopesRef.current.rangeKey !== rangeKey) {
+      loadedScopesRef.current = { rangeKey, attendance: false, surveys: false, photos: false };
+    }
+
+    if (dashboardTab === "surveys" || dashboardTab === "analytics") {
+      await fetchScopeData("surveys", forceRefresh);
+    } else if (dashboardTab === "photos") {
+      await fetchScopeData("attendance", forceRefresh);
+      await fetchScopeData("photos", forceRefresh);
+    } else {
+      await fetchScopeData("attendance", forceRefresh);
+    }
+  }
+
+  // Re-fetch ONLY the active tab when date range or campaign changes
+  useEffect(() => {
+    loadActiveTabStatistics(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dashboardTab, records.length, campaignSlug, startDate, endDate]);
+  }, [campaignSlug, startDate, endDate]);
+
+  // Lazy-load the newly selected tab's data ONLY when you switch to it (0ms if already loaded for this range)
+  useEffect(() => {
+    if (dashboardTab === "surveys" || dashboardTab === "analytics") {
+      fetchScopeData("surveys", false);
+    } else if (dashboardTab === "photos") {
+      if (!loadedScopesRef.current.attendance) {
+        fetchScopeData("attendance", false).then(() => fetchScopeData("photos", false));
+      } else {
+        fetchScopeData("photos", false);
+      }
+    } else {
+      fetchScopeData("attendance", false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardTab]);
 
   // Lazy-load single check-in photo & breadcrumbs when clicking "View" on a shift row
   useEffect(() => {
@@ -1182,11 +1215,15 @@ export default function FieldDashboard({
 
             <button
               type="button"
-              disabled={loading}
-              onClick={() => fetchCheckIns(true)}
+              disabled={loading || surveysLoading || photosLoading}
+              onClick={() => loadActiveTabStatistics(true)}
               className="px-3 py-1.5 rounded-xl text-xs font-bold text-black bg-teal-400 hover:bg-teal-300 flex items-center gap-1.5 transition-all cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  loading || surveysLoading || photosLoading ? "animate-spin" : ""
+                }`}
+              />
               <span>Load Statistics</span>
             </button>
           </div>
@@ -2040,7 +2077,7 @@ export default function FieldDashboard({
           </div>
 
           <div className="rounded-2xl border border-white/10 bg-white/[0.02] overflow-hidden">
-            {loading ? (
+            {surveysLoading ? (
               <div className="py-16 text-center text-xs text-white/40 flex flex-col items-center justify-center gap-2 font-mono">
                 <span className="w-6 h-6 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
                 <span>Loading submitted survey reports...</span>
@@ -2180,6 +2217,12 @@ export default function FieldDashboard({
           TAB 5: VISUAL ANALYTICS (Instant Native Charts + Right-Hand Slicers)
          ══════════════════════════════════════════════════════════════════════════ */}
       {dashboardTab === "analytics" && (
+        surveysLoading ? (
+          <div className="py-20 text-center text-xs text-white/50 rounded-2xl border border-white/10 bg-white/[0.02] flex flex-col items-center justify-center gap-2 font-mono">
+            <span className="w-6 h-6 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
+            <span>Loading visual analytics for selected date range...</span>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left KPI Summary Column (Akida Power BI Left Strip Parity) */}
           <div className="lg:col-span-2 space-y-3">
@@ -2314,6 +2357,7 @@ export default function FieldDashboard({
             </div>
           </div>
         </div>
+        )
       )}
 
       {/* ══════════════════════════════════════════════════════════════════════════
