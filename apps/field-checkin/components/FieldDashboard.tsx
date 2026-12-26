@@ -9,6 +9,7 @@ import type {
   SurveyQuestion,
 } from "@/lib/types";
 import { NIGERIAN_STATES } from "@/lib/types";
+import type { ServerSurveyAnalytics } from "@/lib/query-perf";
 import { DEFAULT_HOSPITAL_QUESTIONS } from "@/lib/survey-templates";
 import { formatDistance, isValidCoordinates } from "@/lib/geo";
 import GeofenceMap from "@/components/GeofenceMap";
@@ -210,18 +211,23 @@ export default function FieldDashboard({
 
   const [records, setRecords] = useState<CheckInRecord[]>([]);
   const [surveys, setSurveys] = useState<SurveyRecord[]>([]);
+  const [surveyTotalCount, setSurveyTotalCount] = useState(0);
+  const [surveyTotalPages, setSurveyTotalPages] = useState(1);
+  const [analyticsData, setAnalyticsData] = useState<ServerSurveyAnalytics | null>(null);
   const [loading, setLoading] = useState(true);
   const [surveysLoading, setSurveysLoading] = useState(false);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [photosLoading, setPhotosLoading] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [inspectPhotoLoading, setInspectPhotoLoading] = useState(false);
   const [surveyPage, setSurveyPage] = useState(1);
+  const [photoPage, setPhotoPage] = useState(1);
   const SURVEYS_PER_PAGE = 100;
+  const PHOTOS_PER_PAGE = 12;
   const loadedScopesRef = useRef<{
     rangeKey: string;
     attendance: boolean;
-    surveys: boolean;
-    photos: boolean;
-  }>({ rangeKey: "", attendance: false, surveys: false, photos: false });
+  }>({ rangeKey: "", attendance: false });
   const [seeding, setSeeding] = useState(false);
   const [reviewingId, setReviewingId] = useState<string>("");
   const [error, setError] = useState("");
@@ -324,107 +330,211 @@ export default function FieldDashboard({
     }
   }
 
-  // Fetch ONLY the requested tab's scope ("attendance" | "surveys" | "photos") on demand
-  async function fetchScopeData(
-    scope: "attendance" | "surveys" | "photos",
-    forceRefresh = false
-  ) {
+  // 1. Fetch Attendance scope ONLY (check-ins summary without base64 photos)
+  async function fetchAttendanceScope(forceRefresh = false) {
     const minD = startDate <= endDate ? startDate : endDate;
     const maxD = startDate <= endDate ? endDate : startDate;
     const rangeKey = `${campaignSlug}::${minD}::${maxD}`;
 
     if (loadedScopesRef.current.rangeKey !== rangeKey) {
-      loadedScopesRef.current = { rangeKey, attendance: false, surveys: false, photos: false };
+      loadedScopesRef.current = { rangeKey, attendance: false };
     }
-    if (!forceRefresh && loadedScopesRef.current[scope]) {
+    if (!forceRefresh && loadedScopesRef.current.attendance) {
       return;
     }
 
     setError("");
-    if (scope === "attendance") setLoading(true);
-    if (scope === "surveys") setSurveysLoading(true);
-    if (scope === "photos") setPhotosLoading(true);
-
+    setLoading(true);
     try {
       const res = await fetch(
         `/api/checkin?campaignId=${encodeURIComponent(
           campaignSlug
         )}&date=${encodeURIComponent(minD)}&startDate=${encodeURIComponent(
           minD
-        )}&endDate=${encodeURIComponent(maxD)}&scope=${scope}${forceRefresh ? "&refresh=1" : ""}`,
+        )}&endDate=${encodeURIComponent(maxD)}&scope=attendance${forceRefresh ? "&refresh=1" : ""}`,
         { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} }
       );
       const data = await res.json();
       if (res.ok && data.success) {
-        if (scope === "attendance") {
-          setRecords(data.records || []);
-          loadedScopesRef.current.attendance = true;
-          loadedScopesRef.current.photos = false;
-        } else if (scope === "surveys") {
-          setSurveys(data.surveys || []);
-          setSurveyPage(1);
-          loadedScopesRef.current.surveys = true;
-        } else if (scope === "photos" && data.photos) {
-          const photoMap = data.photos as Record<string, string>;
-          setRecords((prev) =>
-            prev.map((r) => (photoMap[r.id] ? { ...r, photoUrl: photoMap[r.id] } : r))
-          );
-          loadedScopesRef.current.photos = true;
-        }
+        setRecords(data.records || []);
+        loadedScopesRef.current = { rangeKey, attendance: true };
       } else {
-        setError(data.error || "Failed to load records.");
+        setError(data.error || "Failed to load attendance records.");
       }
     } catch (err: any) {
-      console.error(`Fetch ${scope} error:`, err);
-      setError("Network error. Could not load records.");
+      console.error("Fetch attendance error:", err);
+      setError("Network error. Could not load attendance records.");
     } finally {
-      if (scope === "attendance") setLoading(false);
-      if (scope === "surveys") setSurveysLoading(false);
-      if (scope === "photos") setPhotosLoading(false);
+      setLoading(false);
     }
   }
 
-  // Triggered when the date range or campaign changes: reset stale flags and fetch ONLY the currently active tab
-  async function loadActiveTabStatistics(forceRefresh = false) {
+  // 2. Fetch true server-paginated Submitted Reports page (100 rows/page, ~25 KB JSON)
+  async function fetchSurveysPage(targetPage = surveyPage, forceRefresh = false) {
     const minD = startDate <= endDate ? startDate : endDate;
     const maxD = startDate <= endDate ? endDate : startDate;
-    const rangeKey = `${campaignSlug}::${minD}::${maxD}`;
+    setError("");
+    setSurveysLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        campaignId: campaignSlug,
+        date: minD,
+        startDate: minD,
+        endDate: maxD,
+        scope: "surveys",
+        page: String(targetPage),
+        limit: String(SURVEYS_PER_PAGE),
+        ba: baFilter,
+        state: stateFilter,
+        q: searchQuery.trim(),
+      });
+      if (forceRefresh) qs.set("refresh", "1");
 
-    if (forceRefresh || loadedScopesRef.current.rangeKey !== rangeKey) {
-      loadedScopesRef.current = { rangeKey, attendance: false, surveys: false, photos: false };
-    }
-
-    if (dashboardTab === "surveys" || dashboardTab === "analytics") {
-      await fetchScopeData("surveys", forceRefresh);
-    } else if (dashboardTab === "photos") {
-      await fetchScopeData("attendance", forceRefresh);
-      await fetchScopeData("photos", forceRefresh);
-    } else {
-      await fetchScopeData("attendance", forceRefresh);
+      const res = await fetch(`/api/checkin?${qs.toString()}`, {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setSurveys(data.surveys || []);
+        setSurveyTotalCount(Number(data.totalCount) || 0);
+        setSurveyTotalPages(Math.max(1, Number(data.totalPages) || 1));
+        if (typeof data.page === "number" && data.page !== surveyPage) {
+          setSurveyPage(data.page);
+        }
+      } else {
+        setError(data.error || "Failed to load submitted reports.");
+      }
+    } catch (err: any) {
+      console.error("Fetch surveys page error:", err);
+      setError("Network error. Could not load submitted reports.");
+    } finally {
+      setSurveysLoading(false);
     }
   }
 
-  // Re-fetch ONLY the active tab when date range or campaign changes
-  useEffect(() => {
-    loadActiveTabStatistics(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [campaignSlug, startDate, endDate]);
-
-  // Lazy-load the newly selected tab's data ONLY when you switch to it (0ms if already loaded for this range)
-  useEffect(() => {
-    if (dashboardTab === "surveys" || dashboardTab === "analytics") {
-      fetchScopeData("surveys", false);
-    } else if (dashboardTab === "photos") {
-      if (!loadedScopesRef.current.attendance) {
-        fetchScopeData("attendance", false).then(() => fetchScopeData("photos", false));
-      } else {
-        fetchScopeData("photos", false);
+  // 3. Fetch server-aggregated Visual Analytics (~3 KB JSON instead of thousands of raw survey rows!)
+  async function fetchServerAnalytics(forceRefresh = false) {
+    const minD = startDate <= endDate ? startDate : endDate;
+    const maxD = startDate <= endDate ? endDate : startDate;
+    setError("");
+    setAnalyticsLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        campaignId: campaignSlug,
+        date: minD,
+        startDate: minD,
+        endDate: maxD,
+        scope: "analytics",
+        ba: baFilter,
+        state: stateFilter,
+        q: searchQuery.trim(),
+      });
+      if (analyticsSelectedBas.length > 0) qs.set("slicerBas", analyticsSelectedBas.join(","));
+      if (analyticsSelectedStores.length > 0) {
+        qs.set("slicerStores", analyticsSelectedStores.join(","));
       }
+      if (analyticsSelectedStates.length > 0) {
+        qs.set("slicerStates", analyticsSelectedStates.join(","));
+      }
+      if (forceRefresh) qs.set("refresh", "1");
+
+      const res = await fetch(`/api/checkin?${qs.toString()}`, {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.analytics) {
+        setAnalyticsData(data.analytics as ServerSurveyAnalytics);
+        setSurveyTotalCount(Number(data.analytics.totalRespondents) || 0);
+      } else {
+        setError(data.error || "Failed to load visual analytics.");
+      }
+    } catch (err: any) {
+      console.error("Fetch analytics error:", err);
+      setError("Network error. Could not load visual analytics.");
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }
+
+  // 4. Fetch ONLY the 12 photo URLs visible on the current Audit Attendance Photos page
+  async function fetchPhotosForIds(ids: string[]) {
+    if (ids.length === 0) return;
+    setPhotosLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        campaignId: campaignSlug,
+        scope: "photos",
+        ids: ids.slice(0, PHOTOS_PER_PAGE).join(","),
+      });
+      const res = await fetch(`/api/checkin?${qs.toString()}`, {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.photos) {
+        const photoMap = data.photos as Record<string, string>;
+        setRecords((prev) =>
+          prev.map((r) => (photoMap[r.id] ? { ...r, photoUrl: photoMap[r.id] } : r))
+        );
+      }
+    } catch (err) {
+      console.warn("Could not lazy-load page photos:", err);
+    } finally {
+      setPhotosLoading(false);
+    }
+  }
+
+  // Refresh ONLY the currently active tab
+  async function loadActiveTabStatistics(forceRefresh = false) {
+    if (forceRefresh) {
+      loadedScopesRef.current = { rangeKey: "", attendance: false };
+    }
+    if (dashboardTab === "surveys") {
+      await fetchSurveysPage(surveyPage, forceRefresh);
+    } else if (dashboardTab === "analytics") {
+      await fetchServerAnalytics(forceRefresh);
     } else {
-      fetchScopeData("attendance", false);
+      await fetchAttendanceScope(forceRefresh);
+    }
+  }
+
+  // Re-fetch attendance ONLY when on attendance/calendar/photos tabs and date range changes
+  useEffect(() => {
+    if (dashboardTab === "attendance" || dashboardTab === "calendar" || dashboardTab === "photos") {
+      fetchAttendanceScope(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dashboardTab]);
+  }, [campaignSlug, startDate, endDate, dashboardTab]);
+
+  // Re-fetch server-paginated Submitted Reports ONLY when on the surveys tab
+  useEffect(() => {
+    if (dashboardTab !== "surveys") return;
+    const timer = window.setTimeout(() => {
+      fetchSurveysPage(surveyPage, false);
+    }, searchQuery ? 250 : 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardTab, campaignSlug, startDate, endDate, surveyPage, baFilter, stateFilter, searchQuery]);
+
+  // Re-fetch server-aggregated Visual Analytics (~3 KB) ONLY when on the analytics tab
+  useEffect(() => {
+    if (dashboardTab !== "analytics") return;
+    const timer = window.setTimeout(() => {
+      fetchServerAnalytics(false);
+    }, searchQuery ? 250 : 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    dashboardTab,
+    campaignSlug,
+    startDate,
+    endDate,
+    baFilter,
+    stateFilter,
+    searchQuery,
+    analyticsSelectedBas,
+    analyticsSelectedStores,
+    analyticsSelectedStates,
+  ]);
 
   // Lazy-load single check-in photo & breadcrumbs when clicking "View" on a shift row
   useEffect(() => {
@@ -812,47 +922,55 @@ export default function FieldDashboard({
     URL.revokeObjectURL(url);
   }
 
-  // Filtered surveys for Submitted Reports tab (uses O(1) storeByCodeMap lookup)
-  const filteredSurveys = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    const baLow = baFilter.toLowerCase();
-    const stateLow = stateFilter.toLowerCase();
-    return surveys.filter((s) => {
-      if (baFilter !== "all" && s.baName.toLowerCase() !== baLow) {
-        return false;
-      }
-      if (stateFilter !== "all") {
-        const matchedStore = storeByCodeMap.get((s.storeCode || "").trim().toLowerCase());
-        if (matchedStore?.state?.toLowerCase() !== stateLow) {
-          return false;
-        }
-      }
-      if (!q) return true;
-      return (
-        s.respondentName.toLowerCase().includes(q) ||
-        (s.respondentPhone && s.respondentPhone.includes(q)) ||
-        s.storeName.toLowerCase().includes(q) ||
-        s.storeCode.toLowerCase().includes(q) ||
-        s.baName.toLowerCase().includes(q) ||
-        s.id.toLowerCase().includes(q)
-      );
-    });
-  }, [surveys, searchQuery, baFilter, stateFilter, storeByCodeMap]);
+  // Server-paginated surveys: `surveys` already holds the current page's 100 rows filtered on the server
+  const paginatedSurveys = surveys;
+  const totalSurveyPages = surveyTotalPages;
 
   // Reset pagination when filters change
   useEffect(() => {
     setSurveyPage(1);
-  }, [searchQuery, baFilter, stateFilter, startDate, endDate]);
+    setPhotoPage(1);
+  }, [searchQuery, baFilter, stateFilter, statusFilter, startDate, endDate]);
 
-  const totalSurveyPages = Math.max(1, Math.ceil(filteredSurveys.length / SURVEYS_PER_PAGE));
-  const paginatedSurveys = useMemo(() => {
-    const startIdx = (surveyPage - 1) * SURVEYS_PER_PAGE;
-    return filteredSurveys.slice(startIdx, startIdx + SURVEYS_PER_PAGE);
-  }, [filteredSurveys, surveyPage]);
+  // Helper to fetch 100% of matching surveys across all pages on demand when clicking CSV or COPY
+  async function fetchAllSurveysForExport(): Promise<SurveyRecord[]> {
+    if (surveyTotalCount > 0 && surveys.length >= surveyTotalCount) {
+      return surveys;
+    }
+    const minD = startDate <= endDate ? startDate : endDate;
+    const maxD = startDate <= endDate ? endDate : startDate;
+    const qs = new URLSearchParams({
+      campaignId: campaignSlug,
+      date: minD,
+      startDate: minD,
+      endDate: maxD,
+      scope: "surveys",
+      exportAll: "1",
+      ba: baFilter,
+      state: stateFilter,
+      q: searchQuery.trim(),
+    });
+    const res = await fetch(`/api/checkin?${qs.toString()}`, {
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+    });
+    const data = await res.json();
+    if (res.ok && data.success && Array.isArray(data.surveys)) {
+      return data.surveys as SurveyRecord[];
+    }
+    return surveys;
+  }
 
-  // ── CSV Export for Submitted Reports (With Dynamic Question Columns!) ──
-  function handleExportSurveysCSV() {
-    if (!filteredSurveys.length) return;
+  // ── CSV Export for Submitted Reports (Fetches 100% of matching rows across all pages on demand!) ──
+  async function handleExportSurveysCSV() {
+    if (exportingCsv || (surveyTotalCount === 0 && surveys.length === 0)) return;
+    setExportingCsv(true);
+    let exportRows: SurveyRecord[] = [];
+    try {
+      exportRows = await fetchAllSurveysForExport();
+    } finally {
+      setExportingCsv(false);
+    }
+    if (!exportRows.length) return;
 
     const dynamicHeaders =
       activeSurveyQuestions.length > 0
@@ -872,7 +990,7 @@ export default function FieldDashboard({
       "Notes",
     ];
 
-    const rows = filteredSurveys.map((s) => {
+    const rows = exportRows.map((s) => {
       const timeStr = s.createdAt
         ? new Date(s.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
         : "N/A";
@@ -933,8 +1051,10 @@ export default function FieldDashboard({
     URL.revokeObjectURL(url);
   }
 
-  function handleCopySurveysToClipboard() {
-    if (!filteredSurveys.length) return;
+  async function handleCopySurveysToClipboard() {
+    if (surveyTotalCount === 0 && surveys.length === 0) return;
+    const allRows = await fetchAllSurveysForExport();
+    if (!allRows.length) return;
     const dynamicHeaders =
       activeSurveyQuestions.length > 0
         ? activeSurveyQuestions.map((q) => escapeTsvCell(q.label))
@@ -942,7 +1062,7 @@ export default function FieldDashboard({
     const headerLine = ["RespondentID", "FieldOfficer", "Store", "Date", ...dynamicHeaders].join(
       "\t"
     );
-    const lines = filteredSurveys.map((s) => {
+    const lines = allRows.map((s) => {
       const cols =
         activeSurveyQuestions.length > 0
           ? activeSurveyQuestions.map((q) => escapeTsvCell(getSurveyQuestionAnswer(s, q)))
@@ -970,110 +1090,6 @@ export default function FieldDashboard({
     setCopyFeedback(true);
     setTimeout(() => setCopyFeedback(false), 2000);
   }
-
-  // ── Visual Analytics Slicer & Aggregation Engine (Akida Power BI Parity) ──
-  const analyticsFilteredSurveys = useMemo(() => {
-    return filteredSurveys.filter((s) => {
-      if (
-        analyticsSelectedBas.length > 0 &&
-        !analyticsSelectedBas.includes(s.baName)
-      ) {
-        return false;
-      }
-      if (
-        analyticsSelectedStores.length > 0 &&
-        !analyticsSelectedStores.includes(s.storeName)
-      ) {
-        return false;
-      }
-      if (analyticsSelectedStates.length > 0) {
-        const st = storeByCodeMap.get((s.storeCode || "").trim().toLowerCase());
-        if (!st?.state || !analyticsSelectedStates.includes(st.state)) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [
-    filteredSurveys,
-    analyticsSelectedBas,
-    analyticsSelectedStores,
-    analyticsSelectedStates,
-    storeByCodeMap,
-  ]);
-
-  const analyticsCharts = useMemo(() => {
-    const charts: Array<{
-      id: string;
-      title: string;
-      subtitle: string;
-      data: Array<{ label: string; count: number; color?: string }>;
-    }> = [];
-
-    // 1. Auto-generate chart for each select / checkbox / radio_consent question
-    for (const q of activeSurveyQuestions) {
-      if (q.type === "select" || q.type === "checkbox" || q.type === "radio_consent") {
-        const counts = new Map<string, number>();
-        for (const s of analyticsFilteredSurveys) {
-          const raw = getSurveyQuestionAnswer(s, q);
-          if (q.type === "checkbox") {
-            const parts = raw
-              .split(",")
-              .map((p) => p.trim())
-              .filter((p) => p && p !== "—");
-            for (const part of parts) {
-              counts.set(part, (counts.get(part) || 0) + 1);
-            }
-          } else {
-            let val = raw;
-            if (q.type === "radio_consent") {
-              val = val.toLowerCase().startsWith("yes") ? "Yes — Consented" : "No — Opted Out";
-            }
-            counts.set(val, (counts.get(val) || 0) + 1);
-          }
-        }
-        const data = Array.from(counts.entries())
-          .map(([label, count]) => ({ label, count }))
-          .sort((a, b) => b.count - a.count);
-        charts.push({
-          id: q.id,
-          title: q.label,
-          subtitle: "Response distribution",
-          data,
-        });
-      }
-    }
-
-    // 2. Fallback / additional charts: Submissions by Venue/Hospital & Submissions by Field Officer (BA)
-    const byStore = new Map<string, number>();
-    const byBa = new Map<string, number>();
-    for (const s of analyticsFilteredSurveys) {
-      byStore.set(s.storeName || s.storeCode, (byStore.get(s.storeName || s.storeCode) || 0) + 1);
-      byBa.set(s.baName || "BA", (byBa.get(s.baName || "BA") || 0) + 1);
-    }
-
-    charts.push({
-      id: "_by_venue",
-      title: "Submissions by Venue / Hospital",
-      subtitle: "Share of respondents captured per location",
-      data: Array.from(byStore.entries())
-        .map(([label, count]) => ({ label, count }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 8),
-    });
-
-    charts.push({
-      id: "_by_ba",
-      title: "Submissions by Field Officer (BA)",
-      subtitle: "Productivity breakdown by Brand Ambassador",
-      data: Array.from(byBa.entries())
-        .map(([label, count]) => ({ label, count }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 8),
-    });
-
-    return charts;
-  }, [activeSurveyQuestions, analyticsFilteredSurveys]);
 
   function toggleSlicerItem(
     list: string[],
@@ -1107,6 +1123,24 @@ export default function FieldDashboard({
       );
     });
   }, [records, baFilter, statusFilter, searchQuery]);
+
+  // 12-per-page Audit Attendance Photos pagination + targeted photo hydration
+  const totalPhotoPages = Math.max(1, Math.ceil(photoRecords.length / PHOTOS_PER_PAGE));
+  const paginatedPhotoRecords = useMemo(() => {
+    const startIdx = (photoPage - 1) * PHOTOS_PER_PAGE;
+    return photoRecords.slice(startIdx, startIdx + PHOTOS_PER_PAGE);
+  }, [photoRecords, photoPage]);
+
+  useEffect(() => {
+    if (dashboardTab !== "photos") return;
+    const missingIds = paginatedPhotoRecords
+      .filter((r) => r.hasPhoto && !r.photoUrl)
+      .map((r) => r.id);
+    if (missingIds.length > 0) {
+      fetchPhotosForIds(missingIds);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dashboardTab, photoPage, paginatedPhotoRecords]);
 
   return (
     <div className="space-y-6 animate-fadeIn">
@@ -1215,13 +1249,15 @@ export default function FieldDashboard({
 
             <button
               type="button"
-              disabled={loading || surveysLoading || photosLoading}
+              disabled={loading || surveysLoading || analyticsLoading || photosLoading}
               onClick={() => loadActiveTabStatistics(true)}
               className="px-3 py-1.5 rounded-xl text-xs font-bold text-black bg-teal-400 hover:bg-teal-300 flex items-center gap-1.5 transition-all cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
-                  loading || surveysLoading || photosLoading ? "animate-spin" : ""
+                  loading || surveysLoading || analyticsLoading || photosLoading
+                    ? "animate-spin"
+                    : ""
                 }`}
               />
               <span>Load Statistics</span>
@@ -1382,7 +1418,7 @@ export default function FieldDashboard({
             }`}
           >
             <ClipboardList className="w-3.5 h-3.5" />
-            <span>Submitted Reports ({filteredSurveys.length})</span>
+            <span>Submitted Reports{surveyTotalCount > 0 ? ` (${surveyTotalCount.toLocaleString()})` : ""}</span>
           </button>
 
           <button
@@ -1440,7 +1476,7 @@ export default function FieldDashboard({
           {(dashboardTab === "surveys" || dashboardTab === "analytics") && (
             <button
               type="button"
-              disabled={!filteredSurveys.length}
+              disabled={exportingCsv || (surveyTotalCount === 0 && surveys.length === 0)}
               onClick={handleExportSurveysCSV}
               className="px-3.5 py-2 rounded-xl text-xs font-black text-black bg-emerald-400 hover:bg-emerald-300 disabled:opacity-40 flex items-center gap-1.5 transition-all cursor-pointer"
             >
@@ -1876,8 +1912,9 @@ export default function FieldDashboard({
               No attendance selfie photos found for the selected date range and filters.
             </div>
           ) : (
+            <>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-              {photoRecords.map((rec) => {
+              {paginatedPhotoRecords.map((rec) => {
                 const matchedStore =
                   stores.find(
                     (s) =>
@@ -1983,6 +2020,37 @@ export default function FieldDashboard({
                 );
               })}
             </div>
+            {photoRecords.length > PHOTOS_PER_PAGE && (
+              <div className="px-4 py-3 rounded-2xl border border-white/10 bg-white/[0.02] flex items-center justify-between flex-wrap gap-2 text-xs">
+                <span className="text-white/55 font-mono">
+                  Showing {(photoPage - 1) * PHOTOS_PER_PAGE + 1}–
+                  {Math.min(photoPage * PHOTOS_PER_PAGE, photoRecords.length)} of{" "}
+                  <strong className="text-white">{photoRecords.length}</strong> attendance photos (12 per page)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={photoPage <= 1}
+                    onClick={() => setPhotoPage((p) => Math.max(1, p - 1))}
+                    className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 font-bold disabled:opacity-35 cursor-pointer"
+                  >
+                    ← Prev
+                  </button>
+                  <span className="px-2.5 py-1 font-mono text-[11px] text-teal-300">
+                    Page {photoPage} / {totalPhotoPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={photoPage >= totalPhotoPages}
+                    onClick={() => setPhotoPage((p) => Math.min(totalPhotoPages, p + 1))}
+                    className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 font-bold disabled:opacity-35 cursor-pointer"
+                  >
+                    Next →
+                  </button>
+                </div>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -2082,7 +2150,7 @@ export default function FieldDashboard({
                 <span className="w-6 h-6 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
                 <span>Loading submitted survey reports...</span>
               </div>
-            ) : filteredSurveys.length === 0 ? (
+            ) : paginatedSurveys.length === 0 ? (
               <div className="py-14 text-center text-xs text-white/40">
                 No consumer surveys submitted for the selected date range and filters.
               </div>
@@ -2176,13 +2244,13 @@ export default function FieldDashboard({
                   </tbody>
                 </table>
               </div>
-              {filteredSurveys.length > SURVEYS_PER_PAGE && (
+              {surveyTotalCount > SURVEYS_PER_PAGE && (
                 <div className="px-4 py-3 border-t border-white/10 bg-white/[0.02] flex items-center justify-between flex-wrap gap-2 text-xs">
                   <span className="text-white/55 font-mono">
                     Showing {(surveyPage - 1) * SURVEYS_PER_PAGE + 1}–
-                    {Math.min(surveyPage * SURVEYS_PER_PAGE, filteredSurveys.length)} of{" "}
-                    <strong className="text-white">{filteredSurveys.length.toLocaleString()}</strong>{" "}
-                    surveys (CSV &amp; Analytics include all rows)
+                    {Math.min(surveyPage * SURVEYS_PER_PAGE, surveyTotalCount)} of{" "}
+                    <strong className="text-white">{surveyTotalCount.toLocaleString()}</strong>{" "}
+                    surveys (server-paginated · CSV exports all rows)
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -2214,13 +2282,13 @@ export default function FieldDashboard({
       )}
 
       {/* ══════════════════════════════════════════════════════════════════════════
-          TAB 5: VISUAL ANALYTICS (Instant Native Charts + Right-Hand Slicers)
+          TAB 5: VISUAL ANALYTICS (Server-Aggregated Charts + Right-Hand Slicers)
          ══════════════════════════════════════════════════════════════════════════ */}
       {dashboardTab === "analytics" && (
-        surveysLoading ? (
+        analyticsLoading ? (
           <div className="py-20 text-center text-xs text-white/50 rounded-2xl border border-white/10 bg-white/[0.02] flex flex-col items-center justify-center gap-2 font-mono">
             <span className="w-6 h-6 border-2 border-teal-400 border-t-transparent rounded-full animate-spin" />
-            <span>Loading visual analytics for selected date range...</span>
+            <span>Loading server-aggregated visual analytics...</span>
           </div>
         ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -2229,21 +2297,21 @@ export default function FieldDashboard({
             <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10">
               <p className="text-[10px] font-bold uppercase text-white/45">Total Respondents</p>
               <p className="text-3xl font-black font-mono text-white mt-1">
-                {analyticsFilteredSurveys.length}
+                {(analyticsData?.totalRespondents ?? 0).toLocaleString()}
               </p>
             </div>
 
             <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10">
               <p className="text-[10px] font-bold uppercase text-white/45">Locations Active</p>
               <p className="text-2xl font-black font-mono text-teal-400 mt-1">
-                {new Set(analyticsFilteredSurveys.map((s) => s.storeCode)).size}
+                {analyticsData?.activeLocationsCount ?? 0}
               </p>
             </div>
 
             <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10">
               <p className="text-[10px] font-bold uppercase text-white/45">Field Officers</p>
               <p className="text-2xl font-black font-mono text-amber-300 mt-1">
-                {new Set(analyticsFilteredSurveys.map((s) => s.baName)).size}
+                {analyticsData?.activeBasCount ?? 0}
               </p>
             </div>
 
@@ -2252,15 +2320,7 @@ export default function FieldDashboard({
                 Consent / Conversion
               </p>
               <p className="text-2xl font-black font-mono text-emerald-400 mt-1">
-                {analyticsFilteredSurveys.length > 0
-                  ? `${Math.round(
-                      (analyticsFilteredSurveys.filter(
-                        (s) => s.marketingConsent === true || s.purchasedOnShelf === true
-                      ).length /
-                        analyticsFilteredSurveys.length) *
-                        100
-                    )}%`
-                  : "0%"}
+                {`${analyticsData?.consentRatePct ?? 0}%`}
               </p>
               <span className="text-[10px] text-emerald-300/60">Opt-in / purchase rate</span>
             </div>
@@ -2268,7 +2328,7 @@ export default function FieldDashboard({
 
           {/* Center Donut & Distribution Charts Grid */}
           <div className="lg:col-span-7 grid grid-cols-1 md:grid-cols-2 gap-4">
-            {analyticsCharts.map((c) => (
+            {(analyticsData?.charts || []).map((c) => (
               <DonutBreakdownChart
                 key={c.id}
                 title={c.title}

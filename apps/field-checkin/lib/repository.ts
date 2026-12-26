@@ -639,6 +639,65 @@ export async function getCheckInById(checkInId: string): Promise<CheckInRecord |
 }
 
 /**
+ * Fetches ONLY `photoUrl` for a targeted page of check-in IDs (max 20 per call) scoped to `campaignId`.
+ * Used by the 12-per-page Audit Attendance Photos wall so each page stays small and loads rapidly.
+ */
+export async function getCheckInPhotosByIds(
+  campaignId: string,
+  checkInIds: string[]
+): Promise<Record<string, string>> {
+  const cleanCampaign = campaignId.trim().toLowerCase();
+  const uniqueIds = Array.from(
+    new Set(
+      checkInIds
+        .map((id) => String(id || "").trim())
+        .filter((id) => id.length > 0 && id.length <= 160 && !id.includes("/"))
+    )
+  ).slice(0, 20);
+
+  if (uniqueIds.length === 0) return {};
+  const photos: Record<string, string> = {};
+
+  const adminDb = await getAdminFirestoreOrNull();
+  if (adminDb) {
+    try {
+      const refs = uniqueIds.map((id) => adminDb.collection(COLLECTION_NAME).doc(id));
+      const snaps = await adminDb.getAll(...refs, {
+        fieldMask: ["campaignId", "photoUrl"],
+      });
+      for (const snap of snaps) {
+        if (!snap.exists) continue;
+        const data = snap.data() as { campaignId?: string; photoUrl?: string } | undefined;
+        if (
+          data?.photoUrl &&
+          (!data.campaignId || data.campaignId.trim().toLowerCase() === cleanCampaign)
+        ) {
+          photos[snap.id] = data.photoUrl;
+        }
+      }
+      return photos;
+    } catch (err) {
+      console.warn("Admin getCheckInPhotosByIds failed, falling back to client SDK:", err);
+    }
+  }
+
+  const snaps = await Promise.all(
+    uniqueIds.map((id) => getDoc(doc(db, COLLECTION_NAME, id)).catch(() => null))
+  );
+  for (const snap of snaps) {
+    if (!snap || !snap.exists()) continue;
+    const data = snap.data() as { campaignId?: string; photoUrl?: string };
+    if (
+      data?.photoUrl &&
+      (!data.campaignId || data.campaignId.trim().toLowerCase() === cleanCampaign)
+    ) {
+      photos[snap.id] = data.photoUrl;
+    }
+  }
+  return photos;
+}
+
+/**
  * Retrieves all check-in records for a campaign on a given date or date range.
  * Optimization:
  * 1. Checks 30s server-side TTL cache (unless `bypassCache` is true).
