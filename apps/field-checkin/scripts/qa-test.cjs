@@ -18,6 +18,7 @@ try {
       path.join(projectRoot, "lib/survey-templates.ts"),
       path.join(projectRoot, "lib/backup-utils.ts"),
       path.join(projectRoot, "lib/query-perf.ts"),
+      path.join(projectRoot, "lib/analytics-xlsx.ts"),
       "--outDir",
       outDir,
       "--module",
@@ -82,6 +83,11 @@ try {
     filterAndPaginateSurveys,
     aggregateSurveyAnalytics,
   } = require(path.join(outDir, "query-perf.js"));
+  const {
+    buildFieldAnalyticsReportModel,
+    buildFieldAnalyticsWorkbookXlsx,
+    colLetter,
+  } = require(path.join(outDir, "analytics-xlsx.js"));
   const zlib = require("node:zlib");
 
   const results = [];
@@ -723,6 +729,104 @@ try {
     });
     assert.equal(sliced.totalRespondents, 1);
     assert.equal(sliced.consentRatePct, 100);
+  });
+
+  // ── 8. EXECUTIVE EXCEL (.XLSX + NATIVE CHARTS) & PDF REPORT MODEL QA ──
+  test("Executive Export", "Builds 4-tab native OpenXML .xlsx workbook with valid ZIP header, charts, and Attendance Matrix", () => {
+    assert.equal(colLetter(1), "A");
+    assert.equal(colLetter(27), "AA");
+
+    const report = buildFieldAnalyticsReportModel({
+      campaign: {
+        id: "molfix-sampling",
+        name: "Molfix Hospital Sampling",
+        brandName: "Molfix",
+        activationType: "hospital",
+        stores: [
+          { id: "n11", storeCode: "n11", name: "Nurse11 Hospital", state: "Lagos", baName: "Busayo" },
+          { id: "n12", storeCode: "n12", name: "Nurse12 Clinic", state: "Ogun", baName: "Victoria" },
+        ],
+      },
+      checkIns: [
+        {
+          id: "chk-1",
+          campaignId: "molfix-sampling",
+          storeCode: "n11",
+          storeName: "Nurse11 Hospital",
+          baName: "Busayo",
+          baPhone: "0803",
+          shiftDate: "2026-12-24",
+          checkInTime: "2026-12-24T08:00:00.000Z",
+          checkInLat: 6.5,
+          checkInLng: 3.3,
+          targetLat: 6.5,
+          targetLng: 3.3,
+          distanceMeters: 10,
+          status: "verified",
+          hoursWorked: 7.5,
+          samplesLogged: 2,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      surveys: [
+        {
+          id: "MOLFIX-100001",
+          campaignId: "molfix-sampling",
+          checkInId: "chk-1",
+          storeCode: "n11",
+          storeName: "Nurse11 Hospital",
+          baName: "Busayo",
+          shiftDate: "2026-12-24",
+          surveyType: "hospital",
+          respondentName: "Mrs. Ade",
+          respondentPhone: "08031111111",
+          clinicType: "ANC",
+          marketingConsent: true,
+          createdAt: 1000,
+        },
+        {
+          id: "MOLFIX-100002",
+          campaignId: "molfix-sampling",
+          checkInId: "chk-1",
+          storeCode: "n11",
+          storeName: "Nurse11 Hospital",
+          baName: "Busayo",
+          shiftDate: "2026-12-25",
+          surveyType: "hospital",
+          respondentName: "Mrs. Eze",
+          respondentPhone: "08032222222",
+          clinicType: "IMC",
+          marketingConsent: false,
+          createdAt: 2000,
+        },
+      ],
+      startDate: "2026-12-24",
+      endDate: "2026-12-25",
+    });
+
+    assert.equal(report.totals.totalRespondents, 2);
+    assert.equal(report.totals.verifiedShifts, 1);
+    assert.equal(report.states.length, 2);
+    assert.equal(report.venues.length, 2);
+    assert.deepEqual(report.dateColumns, ["2026-12-24", "2026-12-25"]);
+    assert.equal(report.venues[0].perDateStatus["2026-12-24"], "1");
+    assert.equal(report.venues[0].perDateStatus["2026-12-25"], "0");
+
+    const xlsxBuf = buildFieldAnalyticsWorkbookXlsx(report);
+    assert.ok(Buffer.isBuffer(xlsxBuf));
+    assert.ok(xlsxBuf.byteLength > 2000, `Expected >2KB xlsx, got ${xlsxBuf.byteLength}`);
+    // ZIP magic bytes: PK\x03\x04
+    assert.equal(xlsxBuf[0], 0x50);
+    assert.equal(xlsxBuf[1], 0x4b);
+    assert.equal(xlsxBuf[2], 0x03);
+    assert.equal(xlsxBuf[3], 0x04);
+    // Contains all 4 worksheets + chart XML entries
+    const ascii = xlsxBuf.toString("latin1");
+    assert.ok(ascii.includes("xl/worksheets/sheet1.xml"));
+    assert.ok(ascii.includes("xl/worksheets/sheet4.xml"));
+    assert.ok(ascii.includes("xl/charts/chart1.xml"));
+    assert.ok(ascii.includes("xl/drawings/drawing1.xml"));
   });
 
   const passed = results.filter((r) => r.passed).length;
