@@ -79,6 +79,8 @@ try {
     enumerateDateRange,
     stripHeavyCheckInFields,
     InMemoryTtlCache,
+    filterAndPaginateSurveys,
+    aggregateSurveyAnalytics,
   } = require(path.join(outDir, "query-perf.js"));
   const zlib = require("node:zlib");
 
@@ -619,6 +621,108 @@ try {
 
     cache.set("expired-key", [9], -5);
     assert.equal(cache.get("expired-key"), undefined);
+  });
+
+  test("Query Perf", "Server-side survey pagination filters by BA/State/query and slices exact pages", () => {
+    const mockStores = [
+      { id: "n11", storeCode: "n11", name: "Nurse11", state: "Lagos" },
+      { id: "n12", storeCode: "n12", name: "Nurse12", state: "Ogun" },
+    ];
+    const mockSurveys = Array.from({ length: 25 }, (_, i) => ({
+      id: `MOLFIX-${100000 + i}`,
+      campaignId: "molfix",
+      checkInId: "chk-1",
+      storeCode: i % 2 === 0 ? "n11" : "n12",
+      storeName: i % 2 === 0 ? "Nurse11" : "Nurse12",
+      baName: i % 2 === 0 ? "Busayo" : "Victoria",
+      shiftDate: "2026-12-25",
+      surveyType: "hospital",
+      respondentName: `Mother ${i + 1}`,
+      respondentPhone: `080300000${String(i).padStart(2, "0")}`,
+      marketingConsent: i < 20,
+      createdAt: 1000 + i,
+    }));
+
+    const page2 = filterAndPaginateSurveys({
+      surveys: mockSurveys,
+      stores: mockStores,
+      page: 2,
+      limit: 10,
+    });
+    assert.equal(page2.totalCount, 25);
+    assert.equal(page2.totalPages, 3);
+    assert.equal(page2.page, 2);
+    assert.equal(page2.items.length, 10);
+    assert.equal(page2.items[0].id, "MOLFIX-100010");
+
+    const lagosOnly = filterAndPaginateSurveys({
+      surveys: mockSurveys,
+      stores: mockStores,
+      stateFilter: "Lagos",
+      page: 1,
+      limit: 50,
+    });
+    assert.equal(lagosOnly.totalCount, 13);
+  });
+
+  test("Query Perf", "Server-side Visual Analytics aggregates KPIs, consent %, and Donut charts accurately", () => {
+    const mockStores = [
+      { id: "n11", storeCode: "n11", name: "Nurse11", state: "Lagos" },
+      { id: "n12", storeCode: "n12", name: "Nurse12", state: "Ogun" },
+    ];
+    const mockSurveys = [
+      {
+        id: "MOLFIX-100001",
+        campaignId: "molfix",
+        checkInId: "chk-1",
+        storeCode: "n11",
+        storeName: "Nurse11",
+        baName: "Busayo",
+        shiftDate: "2026-12-25",
+        surveyType: "hospital",
+        respondentName: "Mother A",
+        respondentPhone: "08031111111",
+        clinicType: "ANC",
+        marketingConsent: true,
+        createdAt: 1000,
+      },
+      {
+        id: "MOLFIX-100002",
+        campaignId: "molfix",
+        checkInId: "chk-2",
+        storeCode: "n12",
+        storeName: "Nurse12",
+        baName: "Victoria",
+        shiftDate: "2026-12-25",
+        surveyType: "hospital",
+        respondentName: "Mother B",
+        respondentPhone: "08032222222",
+        clinicType: "IMC",
+        marketingConsent: false,
+        createdAt: 1001,
+      },
+    ];
+
+    const stats = aggregateSurveyAnalytics({
+      surveys: mockSurveys,
+      activationType: "hospital",
+      stores: mockStores,
+    });
+    assert.equal(stats.totalRespondents, 2);
+    assert.equal(stats.activeLocationsCount, 2);
+    assert.equal(stats.activeBasCount, 2);
+    assert.equal(stats.consentRatePct, 50);
+    assert.ok(stats.charts.some((c) => c.id === "_by_store" && c.data.length === 2));
+    assert.ok(stats.charts.some((c) => c.id === "_by_ba" && c.data.length === 2));
+
+    const sliced = aggregateSurveyAnalytics({
+      surveys: mockSurveys,
+      activationType: "hospital",
+      stores: mockStores,
+      selectedBas: ["Busayo"],
+    });
+    assert.equal(sliced.totalRespondents, 1);
+    assert.equal(sliced.consentRatePct, 100);
   });
 
   const passed = results.filter((r) => r.passed).length;

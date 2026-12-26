@@ -6,6 +6,7 @@ import {
   recordShiftHeartbeat,
   reviewCheckInRecord,
   getCheckInById,
+  getCheckInPhotosByIds,
   getDailyCheckIns,
   getStoreTodayCheckIn,
   updateShiftSampleCounter,
@@ -14,7 +15,11 @@ import {
   getTodayDateStr,
   invalidateCampaignQueryCache,
 } from "@/lib/repository";
-import { stripHeavyCheckInFields } from "@/lib/query-perf";
+import {
+  stripHeavyCheckInFields,
+  filterAndPaginateSurveys,
+  aggregateSurveyAnalytics,
+} from "@/lib/query-perf";
 import {
   verifyPassword,
   createSessionToken,
@@ -138,13 +143,23 @@ export async function GET(request: NextRequest) {
       .trim()
       .toLowerCase();
 
-    // 1. On-demand photo-only scope for the Audit Attendance Photos tab
+    // 1. On-demand photo-only scope for the 12-per-page Audit Attendance Photos wall
     if (scopeParam === "photos") {
-      const fullRecords = await getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache, true);
-      const photos: Record<string, string> = {};
-      for (const r of fullRecords) {
-        if (r.photoUrl) {
-          photos[r.id] = r.photoUrl;
+      const idsParam = (searchParams.get("ids") || "").trim();
+      let photos: Record<string, string> = {};
+      if (idsParam) {
+        const idList = idsParam
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 20);
+        photos = await getCheckInPhotosByIds(campaignId, idList);
+      } else {
+        const fullRecords = await getDailyCheckIns(campaignId, dateStr, endDateStr, bypassCache, true);
+        for (const r of fullRecords) {
+          if (r.photoUrl) {
+            photos[r.id] = r.photoUrl;
+          }
         }
       }
       const res = NextResponse.json({
@@ -181,24 +196,91 @@ export async function GET(request: NextRequest) {
       return res;
     }
 
-    // 3. Surveys-only scope (Submitted Reports & Visual Analytics — zero check-in reads!)
+    // 3. Server-paginated Surveys scope (Submitted Reports — returns 100 rows/page, or all rows when exportAll=1)
     if (scopeParam === "surveys") {
-      const surveys = await getDailySurveys(
-        campaignId,
-        dateStr,
-        undefined,
-        endDateStr,
-        bypassCache
-      );
+      const exportAll = searchParams.get("exportAll") === "1";
+      const page = Number(searchParams.get("page") || "1");
+      const limit = Number(searchParams.get("limit") || "100");
+      const baFilter = searchParams.get("ba") || "all";
+      const stateFilter = searchParams.get("state") || "all";
+      const searchQuery = searchParams.get("q") || "";
+
+      const [allSurveys, campaign] = await Promise.all([
+        getDailySurveys(campaignId, dateStr, undefined, endDateStr, bypassCache),
+        stateFilter !== "all" ? getCampaign(campaignId) : Promise.resolve(null),
+      ]);
+
+      const paged = filterAndPaginateSurveys({
+        surveys: allSurveys,
+        stores: campaign?.stores || [],
+        baFilter,
+        stateFilter,
+        searchQuery,
+        page,
+        limit,
+      });
+
       const res = NextResponse.json({
         success: true,
         scope: "surveys",
-        surveys,
+        surveys: exportAll ? paged.filteredAll : paged.items,
+        totalCount: paged.totalCount,
+        page: paged.page,
+        totalPages: paged.totalPages,
+        limit: paged.limit,
         date: dateStr,
         startDate: dateStr,
         endDate: endDateStr,
       });
       res.headers.set("Server-Timing", `surveys;dur=${Date.now() - startedAt}`);
+      return res;
+    }
+
+    // 4. Server-aggregated Visual Analytics scope (returns ~3 KB chart & KPI summary instead of raw survey rows!)
+    if (scopeParam === "analytics") {
+      const baFilter = searchParams.get("ba") || "all";
+      const stateFilter = searchParams.get("state") || "all";
+      const searchQuery = searchParams.get("q") || "";
+      const selectedBas = (searchParams.get("slicerBas") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const selectedStores = (searchParams.get("slicerStores") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const selectedStates = (searchParams.get("slicerStates") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const [allSurveys, campaign] = await Promise.all([
+        getDailySurveys(campaignId, dateStr, undefined, endDateStr, bypassCache),
+        getCampaign(campaignId),
+      ]);
+
+      const analytics = aggregateSurveyAnalytics({
+        surveys: allSurveys,
+        questions: campaign?.surveyQuestions,
+        activationType: campaign?.activationType,
+        stores: campaign?.stores || [],
+        baFilter,
+        stateFilter,
+        searchQuery,
+        selectedBas,
+        selectedStores,
+        selectedStates,
+      });
+
+      const res = NextResponse.json({
+        success: true,
+        scope: "analytics",
+        analytics,
+        date: dateStr,
+        startDate: dateStr,
+        endDate: endDateStr,
+      });
+      res.headers.set("Server-Timing", `analytics;dur=${Date.now() - startedAt}`);
       return res;
     }
 
