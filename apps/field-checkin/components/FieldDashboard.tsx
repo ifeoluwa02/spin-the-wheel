@@ -219,6 +219,8 @@ export default function FieldDashboard({
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [photosLoading, setPhotosLoading] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<"" | "xlsx" | "pdf">("");
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [inspectPhotoLoading, setInspectPhotoLoading] = useState(false);
   const [surveyPage, setSurveyPage] = useState(1);
   const [photoPage, setPhotoPage] = useState(1);
@@ -960,6 +962,63 @@ export default function FieldDashboard({
     return surveys;
   }
 
+  // ── Native Excel (.XLSX + Charts) & Executive Visual (.PDF) Export Handler ──
+  async function handleExportExecutiveReport(format: "xlsx" | "pdf") {
+    if (exportingFormat) return;
+    setShowExportMenu(false);
+    setExportingFormat(format);
+    try {
+      const minD = startDate <= endDate ? startDate : endDate;
+      const maxD = startDate <= endDate ? endDate : startDate;
+      const qs = new URLSearchParams({
+        campaignId: campaignSlug,
+        startDate: minD,
+        endDate: maxD,
+        ba: baFilter,
+        state: stateFilter,
+        q: searchQuery.trim(),
+        format,
+      });
+      if (analyticsSelectedBas.length > 0) qs.set("slicerBas", analyticsSelectedBas.join(","));
+      if (analyticsSelectedStores.length > 0) {
+        qs.set("slicerStores", analyticsSelectedStores.join(","));
+      }
+      if (analyticsSelectedStates.length > 0) {
+        qs.set("slicerStates", analyticsSelectedStates.join(","));
+      }
+
+      const res = await fetch(`/api/analytics/export?${qs.toString()}`, {
+        headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        alert(errJson.error || `Failed to export ${format.toUpperCase()} report.`);
+        return;
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      if (format === "pdf") {
+        window.open(url, "_blank", "noopener,noreferrer");
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } else {
+        const dateSlug = minD === maxD ? minD : `${minD}_to_${maxD}`;
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `Field_Executive_Report_${campaignSlug}_${dateSlug}.xlsx`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+      }
+    } catch (err: any) {
+      console.error(`Export ${format} failed:`, err);
+      alert(`Network error while exporting ${format.toUpperCase()} report.`);
+    } finally {
+      setExportingFormat("");
+    }
+  }
+
   // ── CSV Export for Submitted Reports (Fetches 100% of matching rows across all pages on demand!) ──
   async function handleExportSurveysCSV() {
     if (exportingCsv || (surveyTotalCount === 0 && surveys.length === 0)) return;
@@ -1481,9 +1540,59 @@ export default function FieldDashboard({
               className="px-3.5 py-2 rounded-xl text-xs font-black text-black bg-emerald-400 hover:bg-emerald-300 disabled:opacity-40 flex items-center gap-1.5 transition-all cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download Reports (CSV)</span>
+              <span>{exportingCsv ? "Exporting CSV..." : "Download Reports (CSV)"}</span>
             </button>
           )}
+
+          {/* Unified Executive Export Dropdown: Excel (.XLSX + Native Charts) & Executive PDF */}
+          <div className="relative">
+            <button
+              type="button"
+              disabled={Boolean(exportingFormat)}
+              onClick={() => setShowExportMenu((v) => !v)}
+              className="px-3.5 py-2 rounded-xl text-xs font-black text-black bg-gradient-to-r from-amber-400 to-orange-400 hover:from-amber-300 hover:to-orange-300 disabled:opacity-50 flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {exportingFormat === "xlsx"
+                  ? "Building Excel..."
+                  : exportingFormat === "pdf"
+                  ? "Building PDF..."
+                  : "Export Report ▾"}
+              </span>
+            </button>
+            {showExportMenu && (
+              <div className="absolute right-0 mt-1.5 w-64 p-1.5 rounded-2xl bg-slate-900 border border-white/20 shadow-2xl z-40 space-y-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => handleExportExecutiveReport("xlsx")}
+                  className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 text-white font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span>📊 Excel Report + Charts</span>
+                  <span className="text-[10px] font-mono text-emerald-300">.XLSX</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportExecutiveReport("pdf")}
+                  className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 text-white font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span>📄 Executive Visual Report</span>
+                  <span className="text-[10px] font-mono text-amber-300">.PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    handleExportSurveysCSV();
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 text-white/80 font-semibold flex items-center justify-between cursor-pointer"
+                >
+                  <span>📋 Raw Survey Records</span>
+                  <span className="text-[10px] font-mono text-teal-300">.CSV</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
