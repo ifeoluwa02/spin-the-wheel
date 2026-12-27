@@ -28,13 +28,14 @@ import {
   ExternalLink, Palette, Save, Activity, Target, Layers,
   ChevronRight, ChevronDown, ChevronUp, ChevronsUpDown, Shield, X, Check, Store, MapPin, UserCheck, Copy, AlertTriangle,
   UsersRound, PauseCircle, PlayCircle, Globe, Building2, Search, SlidersHorizontal,
-  Play, Pause, Package, Clock, RefreshCw, Key, FileSpreadsheet, Edit3,
+  Play, Pause, Package, Clock, RefreshCw, Key, FileSpreadsheet, Edit3, Upload,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { getGradientContrastColor, isLightColor } from "@/lib/colors";
 import { getRemainingStock } from "@/lib/pickPrize";
 import TeamTab from "@/components/TeamTab";
 import StorePrizeAnalytics from "@/components/StorePrizeAnalytics";
+import BulkStoreImportModal from "@/components/BulkStoreImportModal";
 
 type Tab = "analytics" | "branding" | "prizes" | "stores" | "export" | "luckydraw" | "team";
 
@@ -220,6 +221,7 @@ export default function AdminDashboard() {
   const [storeSaving, setStoreSaving] = useState(false);
   const [storeToast, setStoreToast] = useState<string | null>(null);
   const [storeToggleLoading, setStoreToggleLoading] = useState<string | null>(null); // storeId being toggled
+  const [bulkImportOpen, setBulkImportOpen] = useState(false);
 
   // Edit Store modal state
   const [editingStore, setEditingStore] = useState<StoreLocation | null>(null);
@@ -2224,14 +2226,37 @@ export default function AdminDashboard() {
 
             {/* Create Store Account Card */}
             <div className="rounded-2xl p-6 space-y-5" style={{ background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)" }}>
-              <div className="border-b border-white/10 pb-3">
-                <h3 className="font-black text-white text-sm flex items-center gap-2" style={{ fontFamily: "Rubik, sans-serif" }}>
-                  <Store className="w-4 h-4 text-teal-400" />
-                  Add Store / Brand Ambassador Account
-                </h3>
-                <p className="text-xs mt-0.5" style={{ color: "rgba(255,255,255,0.35)" }}>
-                  Create dedicated accounts for retail stores, activation leads, or BAs. Each account generates a distinct TV link & QR code for attendee tracking.
-                </p>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-3">
+                <div>
+                  <h3 className="font-black text-white text-sm flex items-center gap-2" style={{ fontFamily: "Rubik, sans-serif" }}>
+                    <Store className="w-4 h-4 text-teal-400" />
+                    Add Store / Brand Ambassador Account
+                  </h3>
+                  <p className="text-xs mt-0.5" style={{ color: "rgba(255,255,255,0.35)" }}>
+                    Create dedicated accounts for retail stores, activation leads, or BAs. Each account generates a distinct TV link &amp; QR code for attendee tracking.
+                  </p>
+                </div>
+                {adminRole === "admin" && (
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <a
+                      href={`/api/admin/store/bulk?action=template&c=${encodeURIComponent(campaign.id)}`}
+                      download
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white transition-all"
+                      title="Download pre-formatted Excel store upload template"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Excel Template</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setBulkImportOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/40 text-teal-300 transition-all cursor-pointer shadow-sm"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Bulk Import Excel / CSV</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               <form onSubmit={handleAddStore} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
@@ -3765,6 +3790,23 @@ export default function AdminDashboard() {
           </div>
         </div>
       )}
+      {/* ── Bulk Store Import Modal ── */}
+      <BulkStoreImportModal
+        isOpen={bulkImportOpen}
+        onClose={() => setBulkImportOpen(false)}
+        campaignId={campaign.id}
+        campaignName={campaign.name || campaign.id}
+        onImported={(updatedStores, importedCount) => {
+          setCampaign((prev) => ({
+            ...prev,
+            stores: updatedStores,
+          }));
+          setStoreToast(
+            `✅ Imported ${importedCount} store${importedCount === 1 ? "" : "s"} and saved live!`
+          );
+          setTimeout(() => setStoreToast(null), 5000);
+        }}
+      />
     </div>
   );
 }
