@@ -93,6 +93,35 @@ export interface CampaignAdmin {
   createdAt?: number;
 }
 
+export type StandardFieldKey = "name" | "phone" | "ageRange" | "gender" | "email";
+export type NameMode = "full" | "split";
+
+export type CustomQuestionType = "text" | "number" | "select" | "yes_no";
+
+export interface CustomFormQuestion {
+  id: string;
+  label: string;
+  type: CustomQuestionType;
+  required: boolean;
+  placeholder?: string;
+  options?: string[];
+}
+
+export interface CampaignFormConfig {
+  nameMode?: NameMode;
+  firstNameLabel?: string;
+  surnameLabel?: string;
+  fieldOrder?: StandardFieldKey[];
+  collectAgeRange?: boolean;
+  requireAgeRange?: boolean;
+  ageRangeLabel?: string;
+  collectGender?: boolean;
+  requireGender?: boolean;
+  collectEmail?: boolean;
+  requireEmail?: boolean;
+  customQuestions?: CustomFormQuestion[];
+}
+
 export interface Campaign {
   id: string;
   name: string;
@@ -115,6 +144,8 @@ export interface Campaign {
   stores?: StoreLocation[]; // Field activation locations / Brand Ambassador accounts
   /** Supervisors created and managed by the Campaign Admin (PM) */
   supervisors?: Supervisor[];
+  /** Optional per-campaign registration form fields & custom questions */
+  formConfig?: CampaignFormConfig;
 }
 
 /** Stored in Firestore config/superAdmin — set once during first-run setup */
@@ -188,6 +219,8 @@ export type Gender = typeof GENDERS[number];
 export interface Participant {
   id?: string;
   name: string;
+  firstName?: string;
+  surname?: string;
   phone: string;
   email?: string;
   ageRange?: string;
@@ -200,6 +233,7 @@ export interface Participant {
   createdAt: number;
   storeCode?: string; // Track which Store or BA generated the spin
   storeName?: string; // Display name of the Store or BA
+  customAnswers?: Record<string, string>; // Answers to campaign-specific custom questions
 }
 
 /** Role of an authenticated session inside /admin */

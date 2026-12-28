@@ -143,11 +143,14 @@ export default function Home() {
           isKiosk: false,
           participant: {
             name: participant.name,
+            firstName: participant.firstName || "",
+            surname: participant.surname || "",
             phone: participant.phone,
             email: participant.email || "",
             ageRange: participant.ageRange || "",
             gender: participant.gender || "",
             storeName: finalStoreName,
+            customAnswers: participant.customAnswers || {},
           },
         }),
       });
@@ -347,6 +350,7 @@ export default function Home() {
               error={regError}
               accentColor={campaign.primaryColor || gc}
               secondaryColor={campaign.secondaryColor || g2}
+              formConfig={campaign.formConfig}
             />
           </div>
         </main>

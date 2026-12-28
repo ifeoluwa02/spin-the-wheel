@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeNigerianPhone } from "@/lib/phone";
 import {
+  validateAndSanitizeFormSubmission,
+  validateAndSanitizeName,
+} from "@/lib/form-config";
+import {
   getCampaign,
   getStoreInventory,
   getEffectivePrizes,
@@ -74,33 +78,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Validate Participant Name (Enforce 2-60 chars, letters only, no numbers, reject PHP/HTML/script code injection)
-    const rawName = typeof participant.name === "string" ? participant.name.trim() : "";
-    if (!rawName || rawName.length < 2 || rawName.length > 60) {
+    const hasAnyName =
+      (typeof participant.name === "string" && participant.name.trim().length > 0) ||
+      (typeof participant.firstName === "string" &&
+        participant.firstName.trim().length > 0 &&
+        typeof participant.surname === "string" &&
+        participant.surname.trim().length > 0);
+    if (!hasAnyName) {
       return NextResponse.json(
-        { error: "Please enter a valid full name between 2 and 60 characters." },
+        { error: "Please enter your name." },
         { status: 400 }
       );
     }
 
-    if (/\d/.test(rawName)) {
-      return NextResponse.json(
-        { error: "Name must not contain numbers." },
-        { status: 400 }
-      );
-    }
-
-    if (/[<>{}\[\]\\\/;`$#%^*+=~|]/.test(rawName) || /<\?php/i.test(rawName)) {
-      return NextResponse.json(
-        { error: "Name contains invalid special or executable characters." },
-        { status: 400 }
-      );
-    }
-
-    // Normalize sanitized name
-    participant.name = rawName.replace(/\s+/g, " ");
-
-    // 3. Validate & Normalize Phone Number
+    // 2. Validate & Normalize Phone Number
     const rawPhone = String(participant.phone || "");
     const normalizedPhone = normalizeNigerianPhone(rawPhone);
     if (!normalizedPhone) {
@@ -142,6 +133,38 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(
           { error: "Campaign is currently inactive or not found." },
           { status: 404 }
+        );
+      }
+
+      // 4b. Validate Participant Name & Dynamic Form Fields Against Campaign Config
+      const nameValidation = validateAndSanitizeName(
+        {
+          name: participant.name,
+          firstName: participant.firstName,
+          surname: participant.surname,
+        },
+        campaign.formConfig
+      );
+      if (!nameValidation.ok) {
+        return NextResponse.json(
+          { error: nameValidation.error },
+          { status: 400 }
+        );
+      }
+
+      const formValidation = validateAndSanitizeFormSubmission(
+        {
+          email: participant.email,
+          ageRange: participant.ageRange,
+          gender: participant.gender,
+          customAnswers: participant.customAnswers,
+        },
+        campaign.formConfig
+      );
+      if (!formValidation.ok) {
+        return NextResponse.json(
+          { error: formValidation.error },
+          { status: 400 }
         );
       }
 
@@ -227,18 +250,15 @@ export async function POST(request: NextRequest) {
         (participant.storeName && participant.storeName !== "Kiosk" ? participant.storeName : "") ||
         (finalStoreCode ? finalStoreCode : "General Stage");
 
-      // 9. Atomic Recording & Inventory Decrement Server-Side
-      const safeName = String(participant.name || "Anonymous").trim().slice(0, 100);
-      const safeEmail = String(participant.email || "").trim().slice(0, 120);
-      const safeAge = String(participant.ageRange || "").trim().slice(0, 30);
-      const safeGender = String(participant.gender || "").trim().slice(0, 30);
-
+      // 9. Atomic Recording Using Validated Fields
       const participantId = await recordParticipant({
-        name: safeName || "Anonymous",
+        name: nameValidation.name,
+        firstName: nameValidation.firstName || undefined,
+        surname: nameValidation.surname || undefined,
         phone: normalizedPhone,
-        email: safeEmail,
-        ageRange: safeAge,
-        gender: safeGender,
+        email: formValidation.email,
+        ageRange: formValidation.ageRange,
+        gender: formValidation.gender,
         campaignId: campaign.id,
         prizeId: wonPrize.id,
         prizeLabel: wonPrize.label,
@@ -247,6 +267,7 @@ export async function POST(request: NextRequest) {
         createdAt: Date.now(),
         storeCode: finalStoreCode,
         storeName: finalStoreName,
+        customAnswers: formValidation.customAnswers,
       });
 
 
