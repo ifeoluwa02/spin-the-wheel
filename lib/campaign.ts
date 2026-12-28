@@ -247,6 +247,25 @@ export async function recordParticipant(participant: Participant): Promise<strin
     storeName: participant.storeName || "",
   };
 
+  if (typeof participant.firstName === "string" && participant.firstName.trim()) {
+    cleanParticipant.firstName = participant.firstName.trim();
+  }
+  if (typeof participant.surname === "string" && participant.surname.trim()) {
+    cleanParticipant.surname = participant.surname.trim();
+  }
+
+  if (participant.customAnswers && typeof participant.customAnswers === "object") {
+    const cleanAnswers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(participant.customAnswers)) {
+      if (typeof v === "string" && v.trim()) {
+        cleanAnswers[k] = v.trim();
+      }
+    }
+    if (Object.keys(cleanAnswers).length > 0) {
+      cleanParticipant.customAnswers = cleanAnswers;
+    }
+  }
+
   // If the participant won a prize, deduct 1 from both global and store-specific available stock pool
   if (cleanParticipant.won && cleanParticipant.prizeId && cleanParticipant.campaignId) {
     incrementPrizeClaimed(cleanParticipant.campaignId, cleanParticipant.prizeId).catch(() => {});

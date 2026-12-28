@@ -315,11 +315,14 @@ export default function KioskPage() {
           isKiosk: true,
           participant: {
             name: participant.name,
+            firstName: participant.firstName || "",
+            surname: participant.surname || "",
             phone: participant.phone,
             email: participant.email || "",
             ageRange: participant.ageRange || "",
             gender: participant.gender || "",
             storeName: storeName || "Kiosk",
+            customAnswers: participant.customAnswers || {},
           },
         }),
       });
@@ -743,6 +746,7 @@ export default function KioskPage() {
                 error={regError}
                 accentColor={campaign.primaryColor || gc}
                 secondaryColor={campaign.secondaryColor || g2}
+                formConfig={campaign.formConfig}
               />
             </div>
             {campaign.stores && campaign.stores.length > 0 && (

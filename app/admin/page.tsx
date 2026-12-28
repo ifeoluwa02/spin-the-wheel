@@ -36,6 +36,8 @@ import { getRemainingStock } from "@/lib/pickPrize";
 import TeamTab from "@/components/TeamTab";
 import StorePrizeAnalytics from "@/components/StorePrizeAnalytics";
 import BulkStoreImportModal from "@/components/BulkStoreImportModal";
+import RegistrationFormEditor from "@/components/RegistrationFormEditor";
+import { getParticipantNameParts, resolveFormConfig } from "@/lib/form-config";
 
 type Tab = "analytics" | "branding" | "prizes" | "stores" | "export" | "luckydraw" | "team";
 
@@ -975,20 +977,74 @@ export default function AdminDashboard() {
         return;
       }
 
-      const headers = ["Name", "Phone", "Age Range", "Gender", "Email", "Prize Won", "Voucher Code", "Status", "Store / BA Name", "Store Code", "Date & Time"];
-      const rows = exportRows.map(p => [
-        `"${p.name}"`,
-        `"${p.phone}"`,
-        `"${p.ageRange || "—"}"`,
-        `"${p.gender || "—"}"`,
-        `"${p.email || ""}"`,
-        `"${p.prizeLabel}"`,
-        `"${p.voucherCode || ""}"`,
-        p.won ? "Winner" : "Non-Winner",
-        `"${p.storeName || "General Stage"}"`,
-        `"${p.storeCode || ""}"`,
-        `"${new Date(p.createdAt).toLocaleString()}"`,
-      ]);
+      const csvEscape = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+
+      // Collect custom question columns from campaign config plus any extra historical keys in exportRows
+      const configuredQuestions = campaign.formConfig?.customQuestions || [];
+      const customColMap = new Map<string, string>();
+      for (const q of configuredQuestions) {
+        if (q.id && q.label) customColMap.set(q.id, q.label);
+      }
+      for (const p of exportRows) {
+        if (p.customAnswers && typeof p.customAnswers === "object") {
+          for (const key of Object.keys(p.customAnswers)) {
+            if (!customColMap.has(key)) customColMap.set(key, key);
+          }
+        }
+      }
+      const customCols = Array.from(customColMap.entries());
+
+      const cfg = resolveFormConfig(campaign.formConfig);
+      const useSplitName =
+        cfg.nameMode === "split" ||
+        exportRows.some((p) => Boolean(p.firstName || p.surname));
+      const phoneFirst =
+        cfg.fieldOrder.indexOf("phone") < cfg.fieldOrder.indexOf("name");
+
+      const nameHeaders = useSplitName
+        ? [cfg.firstNameLabel, cfg.surnameLabel]
+        : ["Name"];
+      const leadingHeaders = phoneFirst
+        ? ["Phone", ...nameHeaders]
+        : [...nameHeaders, "Phone"];
+
+      const headers = [
+        ...leadingHeaders,
+        cfg.ageRangeLabel,
+        "Gender",
+        "Email",
+        ...customCols.map(([, label]) => label),
+        "Prize Won",
+        "Voucher Code",
+        "Status",
+        "Store / BA Name",
+        "Store Code",
+        "Date & Time",
+      ].map(csvEscape);
+
+      const rows = exportRows.map((p) => {
+        const nameParts = getParticipantNameParts(p);
+        const nameCells = useSplitName
+          ? [csvEscape(nameParts.firstName), csvEscape(nameParts.surname)]
+          : [csvEscape(p.name)];
+        const leadingCells = phoneFirst
+          ? [csvEscape(p.phone), ...nameCells]
+          : [...nameCells, csvEscape(p.phone)];
+
+        return [
+          ...leadingCells,
+          csvEscape(p.ageRange || "—"),
+          csvEscape(p.gender || "—"),
+          csvEscape(p.email || ""),
+          ...customCols.map(([id]) => csvEscape(p.customAnswers?.[id] || "")),
+          csvEscape(p.prizeLabel),
+          csvEscape(p.voucherCode || ""),
+          csvEscape(p.won ? "Winner" : "Non-Winner"),
+          csvEscape(p.storeName || "General Stage"),
+          csvEscape(p.storeCode || ""),
+          csvEscape(new Date(p.createdAt).toLocaleString()),
+        ];
+      });
       const rangeLabel =
         dateRangeFilter === "custom" && customFrom && customTo
           ? `${customFrom}_to_${customTo}`
@@ -1730,6 +1786,15 @@ export default function AdminDashboard() {
                 </div>
               </div>
             </div>
+
+            <RegistrationFormEditor
+              formConfig={campaign.formConfig}
+              onChange={(nextFormConfig) =>
+                setCampaign({ ...campaign, formConfig: nextFormConfig })
+              }
+              onSave={handleSave}
+              saving={saving}
+            />
           </div>
         )}
 
@@ -2845,30 +2910,106 @@ export default function AdminDashboard() {
             )}
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left" style={{ fontSize: "12px" }}>
-                <thead>
-                  <tr>
-                    {["Name", "Phone", "Age / Gender", "Email", "Prize", "Voucher", "Store Code", "Date & Time"].map(h => (
-                      <th key={h} className="pb-3 px-2 font-bold uppercase tracking-wide" style={{ color: "rgba(255,255,255,0.25)" }}>{h}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {isTableLoading ? (
-                    <tr>
-                      <td colSpan={8} className="py-12 text-center text-sm font-bold text-teal-400">
-                        <div className="flex items-center justify-center gap-2">
-                          <RefreshCw className="w-4 h-4 animate-spin" />
-                          <span>Loading page {currentPage}...</span>
-                        </div>
-                      </td>
-                    </tr>
-                  ) : displayedTableRows.length === 0 ? (
-                    <tr><td colSpan={8} className="py-12 text-center text-sm" style={{ color: "rgba(255,255,255,0.2)" }}>No records found.</td></tr>
-                  ) : displayedTableRows.map((p, i) => (
-                    <tr key={p.id || i} style={{ borderTop: "1px solid rgba(255,255,255,0.04)" }}>
-                      <td className="py-3 px-2 font-bold text-white">{p.name}</td>
-                      <td className="py-3 px-2 font-mono" style={{ color: "rgba(255,255,255,0.5)" }}>{p.phone}</td>
+              {(() => {
+                const formCfg = resolveFormConfig(campaign.formConfig);
+                const useSplitName = formCfg.nameMode === "split";
+                const phoneFirst =
+                  formCfg.fieldOrder.indexOf("phone") <
+                  formCfg.fieldOrder.indexOf("name");
+                const nameHeaders = useSplitName
+                  ? [formCfg.firstNameLabel, formCfg.surnameLabel]
+                  : ["Name"];
+                const leadingHeaders = phoneFirst
+                  ? ["Phone", ...nameHeaders]
+                  : [...nameHeaders, "Phone"];
+                const tableHeaders = [
+                  ...leadingHeaders,
+                  "Age / Gender",
+                  "Email",
+                  "Prize",
+                  "Voucher",
+                  "Store Code",
+                  "Date & Time",
+                ];
+
+                return (
+                  <table className="w-full text-left" style={{ fontSize: "12px" }}>
+                    <thead>
+                      <tr>
+                        {tableHeaders.map((h) => (
+                          <th
+                            key={h}
+                            className="pb-3 px-2 font-bold uppercase tracking-wide"
+                            style={{ color: "rgba(255,255,255,0.25)" }}
+                          >
+                            {h}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {isTableLoading ? (
+                        <tr>
+                          <td
+                            colSpan={tableHeaders.length}
+                            className="py-12 text-center text-sm font-bold text-teal-400"
+                          >
+                            <div className="flex items-center justify-center gap-2">
+                              <RefreshCw className="w-4 h-4 animate-spin" />
+                              <span>Loading page {currentPage}...</span>
+                            </div>
+                          </td>
+                        </tr>
+                      ) : displayedTableRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={tableHeaders.length}
+                            className="py-12 text-center text-sm"
+                            style={{ color: "rgba(255,255,255,0.2)" }}
+                          >
+                            No records found.
+                          </td>
+                        </tr>
+                      ) : (
+                        displayedTableRows.map((p, i) => {
+                          const parts = getParticipantNameParts(p);
+                          const nameCells = useSplitName ? (
+                            <>
+                              <td className="py-3 px-2 font-bold text-white">
+                                {parts.firstName || "—"}
+                              </td>
+                              <td className="py-3 px-2 font-bold text-white">
+                                {parts.surname || "—"}
+                              </td>
+                            </>
+                          ) : (
+                            <td className="py-3 px-2 font-bold text-white">{p.name}</td>
+                          );
+                          const phoneCell = (
+                            <td
+                              className="py-3 px-2 font-mono"
+                              style={{ color: "rgba(255,255,255,0.5)" }}
+                            >
+                              {p.phone}
+                            </td>
+                          );
+
+                          return (
+                            <tr
+                              key={p.id || i}
+                              style={{ borderTop: "1px solid rgba(255,255,255,0.04)" }}
+                            >
+                              {phoneFirst ? (
+                                <>
+                                  {phoneCell}
+                                  {nameCells}
+                                </>
+                              ) : (
+                                <>
+                                  {nameCells}
+                                  {phoneCell}
+                                </>
+                              )}
                       <td className="py-3 px-2">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {p.ageRange && (
@@ -2881,7 +3022,22 @@ export default function AdminDashboard() {
                               {p.gender}
                             </span>
                           )}
-                          {!p.ageRange && !p.gender && (
+                          {p.customAnswers &&
+                            Object.entries(p.customAnswers).map(([qId, ans]) => {
+                              const label =
+                                campaign.formConfig?.customQuestions?.find((q) => q.id === qId)
+                                  ?.label || qId;
+                              return (
+                                <span
+                                  key={qId}
+                                  className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950/40 text-amber-300 border border-amber-500/25 whitespace-nowrap"
+                                  title={`${label}: ${ans}`}
+                                >
+                                  {label}: {ans}
+                                </span>
+                              );
+                            })}
+                          {!p.ageRange && !p.gender && (!p.customAnswers || Object.keys(p.customAnswers).length === 0) && (
                             <span className="text-[11px] text-white/30">—</span>
                           )}
                         </div>
@@ -2920,9 +3076,13 @@ export default function AdminDashboard() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                          );
+                        })
+                      )}
                 </tbody>
               </table>
+                );
+              })()}
             </div>
 
             {/* ── Table Pagination Controls ── */}
